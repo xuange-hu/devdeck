@@ -22,23 +22,26 @@ function intList(v: unknown): number[] | null {
 }
 
 export function normalizeConfig(input: Partial<DevDeckConfig>, base: DevDeckConfig): DevDeckConfig {
-  const favorites = intList(input.favorites);
-  const ignored = intList(input.ignored);
-  const customPorts = intList(input.customPorts);
+  const source = input && typeof input === "object" ? input : {};
+  const favorites = intList(source.favorites);
+  const ignored = intList(source.ignored);
+  const customPorts = intList(source.customPorts);
   const snapshotInterval =
-    typeof input.snapshotInterval === "number" &&
-    input.snapshotInterval >= 0 &&
-    input.snapshotInterval <= 86400
-      ? Math.round(input.snapshotInterval)
+    typeof source.snapshotInterval === "number" &&
+    Number.isFinite(source.snapshotInterval) &&
+    source.snapshotInterval >= 0 &&
+    source.snapshotInterval <= 86400
+      ? Math.round(source.snapshotInterval)
       : base.snapshotInterval;
   const reportInterval =
-    typeof input.reportInterval === "number" &&
-    input.reportInterval >= 0 &&
-    input.reportInterval <= 86400
-      ? Math.round(input.reportInterval)
+    typeof source.reportInterval === "number" &&
+    Number.isFinite(source.reportInterval) &&
+    source.reportInterval >= 0 &&
+    source.reportInterval <= 86400
+      ? Math.round(source.reportInterval)
       : base.reportInterval;
-  const webhookUrl =
-    typeof input.webhookUrl === "string" ? input.webhookUrl.trim().slice(0, 2048) : base.webhookUrl;
+  const webhookUrl = typeof source.webhookUrl === "string" ? source.webhookUrl.trim() : base.webhookUrl;
+  if (webhookUrl.length > 2048) throw new Error("Webhook URL 长度不能超过 2048 个字符");
   if (webhookUrl) {
     let protocol = "";
     try {
@@ -51,14 +54,14 @@ export function normalizeConfig(input: Partial<DevDeckConfig>, base: DevDeckConf
     }
   }
   const interval =
-    typeof input.interval === "number" &&
-    Number.isFinite(input.interval) &&
-    input.interval >= 0 &&
-    input.interval <= 60
-      ? Math.round(input.interval)
+    typeof source.interval === "number" &&
+    Number.isFinite(source.interval) &&
+    source.interval >= 0 &&
+    source.interval <= 60
+      ? Math.round(source.interval)
       : base.interval;
   const scope =
-    input.scope === "all" || input.scope === "dev" ? input.scope : base.scope;
+    source.scope === "all" || source.scope === "dev" ? source.scope : base.scope;
   return {
     favorites: favorites ?? base.favorites,
     ignored: ignored ?? base.ignored,
@@ -73,9 +76,9 @@ export function normalizeConfig(input: Partial<DevDeckConfig>, base: DevDeckConf
 
 export function csvEscape(value: unknown): string {
   let text = value === null || value === undefined ? "" : String(value);
-  text = text.replace(/\r?\n/g, " ");
-  if (/^[=+\-@\t]/.test(text)) text = "'" + text;
-  if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
+  text = text.replace(/[\r\n]+/g, " ").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ");
+  if (/^[\u0000-\u0020\ufeff]*[=+\-@%|]/.test(text)) text = "'" + text;
+  if (/[",\r\n\t]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
   return text;
 }
 
@@ -96,8 +99,39 @@ export function toCsv(ports: PortEntry[]): string {
   return "\uFEFF" + [header, ...rows].join("\r\n");
 }
 
+export function toCsvExtended(ports: PortEntry[], notes?: Record<string, string>, favorites?: number[]): string {
+  const header = "port,protocol,address,process,pid,memory_kb,category,label,note,favorite";
+  const favSet = new Set(favorites ?? []);
+  const rows = ports.map((p) =>
+    [
+      p.port,
+      p.protocol,
+      csvEscape(p.address ?? ""),
+      csvEscape(p.process),
+      p.pid,
+      p.mem ?? "",
+      p.category,
+      csvEscape(p.label),
+      csvEscape(notes?.[String(p.port)] ?? ""),
+      favSet.has(p.port) ? "true" : "false",
+    ].join(","),
+  );
+  return "﻿" + [header, ...rows].join("\r\n");
+}
+
 function mdEscape(value: string): string {
-  return value.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
+  return value
+    .split(/\r\n?|\n/)
+    .map((line) =>
+      line
+        .replace(/\\/g, "\\\\")
+        .replace(/`/g, "\\`")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/\|/g, "\\|"),
+    )
+    .join("<br>");
 }
 
 export function toMarkdown(
@@ -118,7 +152,7 @@ export function toMarkdown(
     "| ---: | --- | --- | --- | --- | --- | ---: | ---: |",
     ...ports.map(
       (p) =>
-        `| ${p.port} | ${p.protocol} | ${mdEscape(p.address ?? "")} | ${catName[p.category] ?? p.category} | ${mdEscape(p.label)} | ${mdEscape(p.process)} | ${p.pid} | ${p.mem ? Math.round(p.mem / 1024) : "—"} |`,
+        `| ${p.port} | ${mdEscape(p.protocol)} | ${mdEscape(p.address ?? "")} | ${mdEscape(catName[p.category] ?? p.category)} | ${mdEscape(p.label)} | ${mdEscape(p.process)} | ${p.pid} | ${p.mem != null ? Math.round(p.mem / 1024) : "—"} |`,
     ),
     "",
   ];
@@ -127,6 +161,7 @@ export function toMarkdown(
 
 export function escHtml(v: string): string {
   return v
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "�")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -142,7 +177,7 @@ export function toHtml(
   const rows = ports
     .map(
       (p) =>
-        `<tr><td>${p.port}</td><td>${p.protocol}</td><td>${escHtml(p.address ?? "")}</td><td>${p.category}</td><td>${escHtml(p.label)}</td><td>${escHtml(p.process)}</td><td>${p.pid}</td><td>${p.mem ? Math.round(p.mem / 1024) : "—"}</td></tr>`,
+        `<tr><td>${p.port}</td><td>${escHtml(p.protocol)}</td><td>${escHtml(p.address ?? "")}</td><td>${escHtml(p.category)}</td><td>${escHtml(p.label)}</td><td>${escHtml(p.process)}</td><td>${p.pid}</td><td>${p.mem != null ? Math.round(p.mem / 1024) : "—"}</td></tr>`, 
     )
     .join("\n");
   return `<!DOCTYPE html>
@@ -157,8 +192,14 @@ ${rows}
 }
 
 function xmlEscape(value: string): string {
-  return value
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "")
+  return [...value]
+    .map((char) => {
+      const code = char.codePointAt(0) ?? 0;
+      return code === 0x9 || code === 0xa || code === 0xd || (code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff)
+        ? char
+        : "�";
+    })
+    .join("")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -175,7 +216,7 @@ export function toExcelXml(ports: PortEntry[]): string {
     p.label,
     p.process,
     String(p.pid),
-    p.mem ? String(Math.round(p.mem / 1024)) : "",
+    p.mem != null ? String(Math.round(p.mem / 1024)) : "",
   ]);
   const all = [header, ...rows];
   const body = all

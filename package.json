@@ -17,7 +17,8 @@
   "files": [
     "dist/cli.js",
     "dist/cli.js.map",
-    "dist/web"
+    "dist/web",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsup",
@@ -26,11 +27,12 @@
     "start": "node dist/cli.js",
     "scan": "node dist/cli.js scan",
     "ui": "node dist/cli.js ui",
-    "test": "node --import tsx --test test/unit.test.ts test/frontend.test.ts test/e2e.test.ts",
+    "test": "node --import tsx --test test/unit.test.ts test/frontend.test.ts test/e2e.test.ts test/audit-cli.test.ts test/audit-core.test.ts test/audit-web.test.ts test/audit-release.test.ts test/audit-docs.test.ts",
+    "prepack": "npm run build",
     "build:exe": "node scripts/build-exe.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=18.17"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

@@ -1,6 +1,6 @@
 ﻿# DevDeck · 开发端口监管控制台
 
-本地端口监控与释放工具：**Web 图形控制台** + **命令行**双形态，零运行时依赖。
+本地端口监控与释放工具：**Web 图形控制台** + **命令行**双形态，零第三方 npm 运行时依赖；扫描依赖操作系统提供的网络与进程命令。
 
 用于快速看清「哪个端口被哪个进程占用」，并一键释放。
 
@@ -10,7 +10,7 @@
 
 - **跨平台扫描**：Windows 使用 `netstat + PowerShell Get-Process`；macOS/Linux 使用 `lsof -F` / `ss -H`，同时解析 TCP 与 UDP
 - **实时监控**：Web 控制台 SSE 优先、轮询兜底；1/2/3/5/10/30 秒可调，可暂停
-- **进程识别**：进程名、PID、内存、可执行路径、完整命令行、启动时间、父进程、工作目录
+- **进程识别**：进程名、PID、内存、可执行路径、命令行、启动时间、父进程、工作目录（详情字段取决于平台与权限）
 - **一键释放**：单个终止、批量终止、进程树终止，带二次确认与失败详情
 - **变化追踪**：新监听 / 已关闭事件持久化到 `~/.devdeck-history.json`，重启保留；新端口 `NEW` 高亮 + 浏览器通知
 - **导出**：当前筛选列表导出 CSV / JSON；服务端支持 CSV / JSON / Markdown / HTML / Excel XML
@@ -29,11 +29,13 @@ DevDeck 不是 npm 库，也不是多主机监控平台，定位是**单机、�
 
 完整对比：https://github.com/xuange-hu/devdeck/blob/main/docs/compare.md
 
-## 安装（推荐）
+## 安装
+
+本页描述当前源码。下面固定为 `v0.8.0` 的安装示例属于历史发行版；当前源码的后续修复不会自动进入已发布的 tarball 或 exe。需要这些修复时，按「从源码安装」构建，或在 Releases 中核对已发布的更新及资产。
 
 ### Windows
 
-下载单文件 exe，解压后直接运行，不需要安装 Node：
+下载单文件 exe 后直接运行，不需要解压，也不需要安装 Node：
 
 ```text
 https://github.com/xuange-hu/devdeck/releases/latest/download/devdeck.exe
@@ -48,15 +50,20 @@ npm install -g https://github.com/xuange-hu/devdeck/releases/download/v0.8.0/dev
 devdeck version
 ```
 
-> npm registry 上的 `devdeck-cli` 仍在发布流程中；如果 `npm install -g devdeck-cli` 暂时 404，请使用上面的 Release 安装。
+npm registry 和 Releases 的发布状态可能变化，可用 `npm view devdeck-cli version` 查询 registry；本文不据此声明某个修复已经发布。
 
 ## 从源码安装
 
+开发验证使用 Node.js 20 或 22 与 npm 10+；最低 Node 版本以 `package.json` 的 `engines` 为准。先克隆仓库，或进入已下载的源码目录：
+
 ```bash
+git clone https://github.com/xuange-hu/devdeck.git
 cd devdeck
-npm install
+npm ci
 npm run build
 ```
+
+macOS 需要 `lsof` 和 `ps`；Linux 需要 `lsof` 或 `ss`（通常由 `iproute2` 提供），进程详情使用 `ps`。连接统计在 Linux 上使用 `ss`。Windows 使用 `netstat` 和 PowerShell。缺少系统命令时，应按所在系统安装相应工具。
 
 ### 源码安装后全局链接（可选）
 
@@ -93,7 +100,7 @@ devdeck find node
 # 实时监控（每 3 秒刷新）
 devdeck watch -i 3 --all
 
-# 终止进程（可一次多个）
+# 终止进程（可一次多个；CLI 直接执行，不弹出 Web 二次确认）
 devdeck kill 12345 23456
 
 # 终止进程树
@@ -144,7 +151,7 @@ npx @vscode/vsce package
 code --install-extension devdeck-vscode-0.1.0.vsix
 ```
 
-扩展会自动使用工作区的 `dist/cli.js`；没有本地构建时使用 PATH 中的 `devdeck`。详见 `vscode/README.md`。
+扩展会使用可信 DevDeck 工作区（`package.json` 名称为 `devdeck-cli`）的 `dist/cli.js`；没有匹配的本地构建时使用 PATH 中的 `devdeck`。受限模式和虚拟工作区不运行进程命令。详见 `vscode/README.md`。
 
 ## 配置
 
@@ -163,7 +170,11 @@ code --install-extension devdeck-vscode-0.1.0.vsix
 }
 ```
 
-Web 控制台与 API 均可修改，保存即生效。备注、告警、分组、颜色、快照、工作区、主题/语言等个性化数据保存在浏览器 localStorage；「导出配置」会同时导出服务端配置与这些本地数据。
+Web 控制台与 API 均可修改，保存即生效。`interval`、`snapshotInterval` 与 `reportInterval` 的单位都是秒；`0` 分别表示暂停实时刷新、关闭定时快照、关闭定时报告。
+
+备注、告警、分组、颜色、手动快照、工作区、主题/语言等个性化数据保存在当前浏览器的 localStorage，按协议、主机和端口隔离；更换浏览器或控制台端口后不会自动迁移。「导出配置」包含服务端配置，以及备注、告警、分组、端口颜色、内存阈值、主题、语言和主色；手动快照与工作区不在配置导出范围内。定时快照与报告另存于 `~/.devdeck-snapshots` 和 `~/.devdeck-reports`，不属于浏览器 localStorage。
+
+默认不上传数据。配置非空 `webhookUrl` 后，服务会将端口变化事件发送到指定 HTTP(S) 地址，包含端口、PID、进程名、监听地址与时间。
 
 ## HTTP API
 
@@ -199,7 +210,7 @@ Web 控制台与 API 均可修改，保存即生效。备注、告警、分组�
 ```bash
 npm run typecheck   # TypeScript 类型检查（含测试）
 npm run build       # tsup 构建 + 复制 Web 资源到 dist
-npm test            # 单元 + 前端完整性 + 端到端（38 项）
+npm test            # 运行完整测试套件，测试数量以本次输出为准
 npm run start       # 运行构建产物
 ```
 
@@ -226,9 +237,9 @@ devdeck/
 
 ## 说明
 
-- 终止受系统保护的进程需要管理员权限；失败时会给出明确提示。
-- Windows 下进程路径/命令行对部分系统进程可能因权限不可读，属正常现象。
-- macOS/Linux 的进程名、命令行、父进程依赖 `ps` / `lsof` 的权限；无权限时对应字段会降级。
+- Web API 会拒绝终止自身与受保护的系统关键进程，提升权限不会解除这些保护。其他进程可能因操作系统权限不足而终止失败，接口会返回失败详情。
+- 进程详情按平台与权限返回：Windows 当前不提供工作目录，部分系统进程的路径/命令行也可能不可读。
+- macOS/Linux 的进程名、命令行、父进程依赖 `ps` / `lsof` 的权限；无权限或系统未提供相应信息时字段会缺省。
 - 端口扫描基于系统命令输出，首次扫描在 Windows 上可能需要数秒（PowerShell 枚举进程），之后有缓存。
 - 快照与报告默认保留最近 200 个文件，目录分别为 `~/.devdeck-snapshots` 与 `~/.devdeck-reports`。
 
@@ -246,9 +257,9 @@ npm run build:exe
 
 生成 `dist/devdeck.exe`（约 90MB，内置 Node 运行时与 Web UI，无需安装 Node 即可运行）。
 
-```bash
-dist\devdeck.exe             # 启动 Web 控制台
-dist\devdeck.exe scan --all  # 命令行
+```powershell
+./dist/devdeck.exe             # 启动 Web 控制台
+./dist/devdeck.exe scan --all  # 命令行
 ```
 
 原理：esbuild 打包 CJS → Node SEA 生成 blob → postject 注入 Node 运行时（`scripts/build-exe.js` 自动化）。

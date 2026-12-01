@@ -107,18 +107,15 @@ function execTimeout(cmd: string, args: string[], timeout = 8000) {
 }
 
 function splitLocal(value: string): { address: string; port: number } {
-  const idx = value.lastIndexOf(":");
-  if (idx < 0) return { address: value, port: Number.NaN };
-  return {
-    address: value.slice(0, idx) || "*",
-    port: Number(value.slice(idx + 1)),
-  };
+  const match = value.match(/^(.*):(\d+)(?:\s+\([^)]*\))?$/);
+  if (!match) return { address: value, port: Number.NaN };
+  return { address: match[1] || "*", port: Number(match[2]) };
 }
 
 function dedupe(entries: PortEntry[]): PortEntry[] {
   const map = new Map<string, PortEntry>();
   for (const entry of entries) {
-    const key = `${entry.protocol}|${entry.address ?? ""}|${entry.port}`;
+    const key = `${entry.protocol}|${entry.address ?? ""}|${entry.port}|${entry.pid}`;
     if (!map.has(key)) map.set(key, entry);
   }
   return [...map.values()].sort(
@@ -130,40 +127,48 @@ function dedupe(entries: PortEntry[]): PortEntry[] {
 }
 
 let procCache: { at: number; map: Map<number, ProcInfo> } | null = null;
+let procInflight: Promise<Map<number, ProcInfo>> | null = null;
 const PROC_CACHE_TTL = 10000;
 const PS_PROC_SCRIPT =
   'Get-Process | ForEach-Object { "$($_.Id)|$($_.ProcessName)|$($_.WorkingSet64)|$($_.CPU)|$($_.Path)" }';
 
 async function getProcMap(): Promise<Map<number, ProcInfo>> {
   if (procCache && Date.now() - procCache.at < PROC_CACHE_TTL) return procCache.map;
-  const map = new Map<number, ProcInfo>();
-  try {
-    const { stdout } = await execTimeout(
-      "powershell",
-      ["-NoProfile", "-NonInteractive", "-Command", PS_PROC_SCRIPT],
-      30000,
-    );
-    for (const line of stdout.split(/\r?\n/)) {
-      const parts = line.trim().split("|");
-      if (parts.length < 3) continue;
-      const pid = Number(parts[0]);
-      const name = parts[1];
-      const bytes = Number(parts[2]);
-      const cpuSec = Number(parts[3]);
-      const path = parts[4];
-      if (!Number.isInteger(pid) || !name) continue;
-      map.set(pid, {
-        name,
-        memKb: Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes / 1024) : undefined,
-        cpuSec: Number.isFinite(cpuSec) ? cpuSec : undefined,
-        path: path || undefined,
-      });
+  if (procInflight) return procInflight;
+  procInflight = (async () => {
+    const map = new Map<number, ProcInfo>();
+    try {
+      const { stdout } = await execTimeout(
+        "powershell",
+        ["-NoProfile", "-NonInteractive", "-Command", PS_PROC_SCRIPT],
+        30000,
+      );
+      for (const line of stdout.split(/\r?\n/)) {
+        const parts = line.trim().split("|");
+        if (parts.length < 3) continue;
+        const pid = Number(parts[0]);
+        const name = parts[1];
+        const bytes = Number(parts[2]);
+        const cpuSec = Number(parts[3]);
+        const path = parts.slice(4).join("|");
+        if (!Number.isSafeInteger(pid) || pid <= 0 || !name) continue;
+        if (name.includes("|")) continue;
+        map.set(pid, {
+          name,
+          memKb: Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes / 1024) : undefined,
+          cpuSec: Number.isFinite(cpuSec) ? cpuSec : undefined,
+          path: path || undefined,
+        });
+      }
+      procCache = { at: Date.now(), map };
+    } catch {
+      /* 枚举失败时保留空表，进程名回退 unknown */
     }
-    procCache = { at: Date.now(), map };
-  } catch {
-    /* 枚举失败时保留空表，进程名回退 unknown */
-  }
-  return map;
+    return map;
+  })().finally(() => {
+    procInflight = null;
+  });
+  return procInflight;
 }
 
 export function parseWindowsOutput(
@@ -175,8 +180,8 @@ export function parseWindowsOutput(
   const add = (local: string, pid: number, protocol: PortProtocol) => {
     const { address, port } = splitLocal(local);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) return;
-    if (!Number.isInteger(pid) || pid < 0) return;
-    const key = `${protocol}|${address}|${port}`;
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffffffff) return;
+    const key = `${protocol}|${address}|${port}|${pid}`;
     if (results.has(key)) return;
     const info = procs.get(pid);
     results.set(key, {
@@ -235,7 +240,8 @@ export function parseLsofOutput(stdout: string, protocol: PortProtocol): PortEnt
     const value = line.slice(1).trim();
     if (tag === "p") {
       flush();
-      pid = Number(value);
+      const parsedPid = Number(value);
+      pid = Number.isSafeInteger(parsedPid) && parsedPid > 0 ? parsedPid : 0;
       process = "unknown";
     } else if (tag === "c") {
       process = value || "unknown";
@@ -253,12 +259,14 @@ export function parseSsOutput(stdout: string): PortEntry[] {
     const line = rawLine.trim();
     if (!line) continue;
     const match = line.match(
-      /^(tcp|udp)\s+\S+\s+\d+\s+\d+\s+(\S+)\s+\S+\s*(.*)$/,
+      /^(tcp|udp)\s+(\S+)\s+\d+\s+\d+\s+(\S+)\s+\S+\s*(.*)$/,
     );
     if (!match) continue;
     const protocol = match[1] as PortProtocol;
-    const local = match[2] ?? "";
-    const rest = match[3] ?? "";
+    const state = match[2];
+    if ((protocol === "tcp" && state !== "LISTEN") || (protocol === "udp" && state !== "UNCONN")) continue;
+    const local = match[3] ?? "";
+    const rest = match[4] ?? "";
     const { address, port } = splitLocal(local);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) continue;
     const pidMatch = rest.match(/\bpid=(\d+)/);
@@ -286,29 +294,28 @@ async function parseWindows(): Promise<PortEntry[]> {
 
 async function parseUnix(): Promise<PortEntry[]> {
   const entries: PortEntry[] = [];
-  let lsofOk = false;
+  const failed: PortProtocol[] = [];
 
-  try {
-    const { stdout } = await execTimeout("lsof", ["-iTCP", "-sTCP:LISTEN", "-n", "-P", "-Fpcn"]);
-    lsofOk = true;
-    entries.push(...parseLsofOutput(stdout, "tcp"));
-  } catch {
-    /* lsof 不可用或输出失败 */
-  }
-  try {
-    const { stdout } = await execTimeout("lsof", ["-iUDP", "-n", "-P", "-Fpcn"]);
-    lsofOk = true;
-    entries.push(...parseLsofOutput(stdout, "udp"));
-  } catch {
-    /* UDP 查询失败不影响 TCP */
+  for (const protocol of ["tcp", "udp"] as const) {
+    try {
+      const args = protocol === "tcp"
+        ? ["-iTCP", "-sTCP:LISTEN", "-n", "-P", "-Fpcn"]
+        : ["-iUDP", "-n", "-P", "-Fpcn"];
+      const { stdout } = await execTimeout("lsof", args);
+      entries.push(...parseLsofOutput(stdout, protocol));
+    } catch (err) {
+      failed.push(protocol);
+      if (process.env.DEVDECK_DEBUG) console.error(`lsof ${protocol} failed:`, err);
+    }
   }
 
-  if (!lsofOk) {
+  if (failed.length) {
     try {
       const { stdout } = await execTimeout("ss", ["-H", "-tulnp"]);
-      entries.push(...parseSsOutput(stdout));
+      const fallback = parseSsOutput(stdout);
+      entries.push(...fallback.filter((entry) => failed.includes(entry.protocol)));
     } catch {
-      return [];
+      /* 单个枚举工具不可用时保留其他协议的结果 */
     }
   }
 
@@ -467,12 +474,12 @@ export function probeTcp(host: string, port: number, timeoutMs = 3000): Promise<
   return new Promise((resolve) => {
     const started = Date.now();
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const socket = connect({ host, port });
-    const timer = setTimeout(() => finish(false, "timeout"), timeoutMs);
     const finish = (ok: boolean, error?: string) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       try {
         socket.destroy();
       } catch {
@@ -480,6 +487,7 @@ export function probeTcp(host: string, port: number, timeoutMs = 3000): Promise<
       }
       resolve({ host, port, ok, latencyMs: Date.now() - started, error });
     };
+    timer = setTimeout(() => finish(false, "timeout"), timeoutMs);
     socket.once("connect", () => finish(true));
     socket.once("error", (err) => finish(false, (err as NodeJS.ErrnoException).code ?? String(err)));
     socket.setTimeout(timeoutMs, () => finish(false, "timeout"));
@@ -499,7 +507,7 @@ const CONNECTION_CACHE_TTL = 2000;
 
 export async function connectionStats(): Promise<ConnectionStats> {
   if (connectionCache && Date.now() - connectionCache.at < CONNECTION_CACHE_TTL) {
-    return connectionCache.stats;
+    return { ...connectionCache.stats };
   }
   const stats: ConnectionStats = { listening: 0, established: 0, timeWait: 0, closeWait: 0, other: 0 };
   try {

@@ -6,29 +6,48 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release:
     runs-on: windows-latest
+    permissions:
+      contents: write
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+          architecture: x64
           cache: npm
       - run: npm ci
       - name: Verify tag matches package version
         shell: bash
         run: |
-          node -e "const p=require('./package.json'); const t=process.env.GITHUB_REF_NAME.replace(/^v/,''); if(p.version!==t){ console.error('tag '+t+' != package '+p.version); process.exit(1); }"
+          node -e "const p=require('./package.json'); const t=process.env.GITHUB_REF_NAME; if(t!=='v'+p.version){ console.error('tag '+t+' != v'+p.version); process.exit(1); }"
+      - run: npm run typecheck
       - run: npm run build
-      - run: npm run build:exe
+      - run: npm test
       - run: npm pack
+      - run: npm run build:exe
+      - name: Smoke test release executable
+        shell: pwsh
+        run: |
+          & ./dist/devdeck.exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./dist/devdeck.exe help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             dist/devdeck.exe
+            dist/LICENSE
+            dist/NODE-LICENSE.txt
             devdeck-cli-*.tgz
           generate_release_notes: true

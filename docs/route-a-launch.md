@@ -2,23 +2,34 @@
 
 目标：把 DevDeck 做成“开发者日常端口工具”的头部，先拿到 **1000 下载 / 100 Star / 10 个真实反馈**，再谈增长。
 
-## 当前事实（先确认）
+## 发布前检查
 
-- npm 未登录：`npm whoami` 返回 `ENEEDAUTH`
-- `devdeck-cli` 尚未发布：`npm view devdeck-cli version` 返回 404
-- 本机未安装 `gh` CLI
-- 代码修改在工作区，**尚未 commit/push**
+登录、registry、工具安装和工作区状态随机器与时间变化，发布前在目标环境执行：
 
-这些不是代码问题，是发布动作没做。
+```bash
+npm whoami
+npm view devdeck-cli version
+git status --short
+git tag --list
+```
+
+本文是发布操作清单，不表示这些动作已完成。`v0.8.0` 是历史版本示例；源码修复不改变已经下载的发行包。维护者应先确定新的版本号，更新 `package.json` 与 `package-lock.json`，确认该版本未发布，并核对发行说明。
 
 ## 第 0 步：提交并推送
 
+在仓库根目录完成验证，再检查并提交本次发行所需的改动：
+
 ```bash
-cd devdeck
-git add -A
-git commit -m "feat: v0.8.0 全面修复与体验打磨"
-git push origin main
+npm ci
+npm run typecheck
+npm run build
+npm test
+npm pack --dry-run
+git diff --check
+git diff
 ```
+
+确认待发布版本与文件后，按仓库的分支/PR 流程提交并推送。不要直接把整个工作区中的无关文件加入发行提交。
 
 ## 第 1 步：发布 npm
 
@@ -40,25 +51,28 @@ devdeck version
 
 打 tag 会触发 `.github/workflows/release.yml`：Windows runner 构建 exe 和 npm 包并上传 Release。
 
+在已提交且已通过验证的发行分支执行以下 Bash 命令，从包版本推导标签，避免重复使用 `v0.8.0`：
+
 ```bash
-git tag v0.8.0
-git push origin v0.8.0
+version=$(node -p "require('./package.json').version")
+git tag "v$version"
+git push origin "v$version"
 ```
 
-在 Actions 里确认 Release 成功，检查两个资产：
+在 Actions 里确认 Release 成功，检查以下资产：
 
 - `devdeck.exe`
-- `devdeck-cli-0.8.0.tgz`
+- `devdeck-cli-版本号.tgz`（文件名中的版本必须与包版本和 tag 一致）
+- `LICENSE` 与 `NODE-LICENSE.txt`（项目及内嵌 Node 运行时许可证）
 
 如果没有 Actions 权限，也可以手动：
 
 ```bash
-npm run build
-npm run build:exe
 npm pack
+npm run build:exe
 ```
 
-然后在 GitHub Releases 页面上传 `dist/devdeck.exe` 与 `devdeck-cli-0.8.0.tgz`。
+`npm pack` 的 `prepack` 会重新构建并清理 `dist`，因此必须先打 npm 包，再构建 exe。然后在 GitHub Releases 页面上传 `dist/devdeck.exe`、`dist/LICENSE`、`dist/NODE-LICENSE.txt` 与本次 `npm pack` 实际生成的 `.tgz`。手动构建 exe 需要在 Windows 上执行，并核对构建器要求的 Node 版本。
 
 ## 第 3 步：仓库门面
 
@@ -136,4 +150,4 @@ Release 资产可访问后：
 - 不要继续加第十批功能
 - 不要做多主机/容器/云同步（路线 B 的事）
 - 不要在没有用户反馈前做团队版/计费
-- 不要把时间花在重构内部代码；当前工程质量已经够用
+- 发布前优先处理可复现的正确性问题，以实际验证结果评估工程质量

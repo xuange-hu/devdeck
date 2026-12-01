@@ -1,95 +1,223 @@
-import { test, before, after } from "node:test";
+import { test as nodeTest, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..");
 const CLI = join(ROOT, "dist", "cli.js");
-const PORT = 18770;
-const BASE = `http://127.0.0.1:${PORT}`;
+const VERSION = (JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8")) as { version: string }).version;
 const tmpHome = mkdtempSync(join(tmpdir(), "devdeck-e2e-"));
+const childEnv = { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, TMP: tmpHome, TEMP: tmpHome, TMPDIR: tmpHome, NO_COLOR: "1" };
+const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { timeout: 60000 }, fn);
 
-let child: ReturnType<typeof spawn> | null = null;
+let child: ChildProcess | null = null;
+let childClosed: Promise<void> | null = null;
+let childError: Error | null = null;
+let childOutput = "";
+let base = "";
+let port = 0;
 let token = "";
 
-async function retryFetch(url: string, init?: RequestInit, retries = 2): Promise<Response> {
-  let lastErr: unknown;
-  for (let i = 0; i <= retries; i++) {
-    try {
-      return await fetch(url, init);
-    } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") throw err;
-      lastErr = err;
-      await new Promise((r) => setTimeout(r, 150));
-    }
-  }
-  throw lastErr;
+async function unusedPort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+  return address.port;
 }
 
-async function waitForServer(timeout = 20000): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    try {
-      const r = await retryFetch(`${BASE}/api/health`);
-      if (r.ok) return;
-    } catch {
-      /* not ready */
-    }
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  throw new Error("server did not start");
-}
-
-function authHeaders(extra?: Record<string, string>): Record<string, string> {
-  return { "X-DevDeck-Token": token, ...(extra ?? {}) };
-}
-
-function api(path: string, init: RequestInit = {}): Promise<Response> {
-  return retryFetch(BASE + path, {
+function request(path: string, init: RequestInit = {}): Promise<Response> {
+  return fetch(base + path, {
     ...init,
-    headers: authHeaders(init.headers as Record<string, string> | undefined),
+    signal: init.signal ?? AbortSignal.timeout(30000),
   });
 }
 
-async function firstChunk(res: Response): Promise<{ reader: ReadableStreamDefaultReader<Uint8Array>; text: string }> {
-  const reader = res.body!.getReader();
-  const { value } = await reader.read();
-  return { reader, text: new TextDecoder().decode(value) };
+function authHeaders(extra?: RequestInit["headers"]): Headers {
+  const headers = new Headers(extra);
+  headers.set("X-DevDeck-Token", token);
+  return headers;
+}
+
+function api(path: string, init: RequestInit = {}): Promise<Response> {
+  return request(path, { ...init, headers: authHeaders(init.headers) });
+}
+
+async function jsonApi<T>(path: string, init: RequestInit = {}, status = 200): Promise<T> {
+  const response = await api(path, init);
+  assert.equal(response.status, status, `${init.method ?? "GET"} ${path}`);
+  assert.match(response.headers.get("content-type") ?? "", /application\/json/);
+  return await response.json() as T;
+}
+
+async function runCli(args: string[], timeout = 30000): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const proc = spawn(process.execPath, [CLI, ...args], {
+    cwd: tmpHome,
+    env: childEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let stdout = "";
+  let stderr = "";
+  proc.stdout.setEncoding("utf-8");
+  proc.stderr.setEncoding("utf-8");
+  proc.stdout.on("data", (text: string) => { stdout += text; });
+  proc.stderr.on("data", (text: string) => { stderr += text; });
+  return new Promise((resolve, reject) => {
+    let timedOut = false;
+    let spawnError: Error | null = null;
+    const timer = setTimeout(() => { timedOut = true; proc.kill("SIGKILL"); }, timeout);
+    proc.once("error", (err) => { spawnError = err; });
+    proc.once("close", (code, signal) => {
+      clearTimeout(timer);
+      if (spawnError) return reject(spawnError);
+      if (timedOut || signal) return reject(new Error(`CLI ${args.join(" ")} 未正常退出 (${signal ?? "超时"})\n${stderr}`));
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+function waitForAddress(proc: ChildProcess): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => finish(new Error(`控制台启动超时\n${childOutput}`)), 20000);
+    const onData = () => {
+      const match = childOutput.match(/http:\/\/127\.0\.0\.1:(\d{1,5})(?=\s)/);
+      if (match) finish(null, match[0]);
+    };
+    const onError = (err: Error) => finish(err);
+    const onExit = (code: number | null) => finish(new Error(`控制台提前退出 (${code})\n${childOutput}`));
+    function finish(err: Error | null, address?: string) {
+      clearTimeout(timer);
+      proc.stdout?.off("data", onData);
+      proc.off("error", onError);
+      proc.off("exit", onExit);
+      if (err) reject(err);
+      else resolve(address!);
+    }
+    proc.stdout?.on("data", onData);
+    proc.once("error", onError);
+    proc.once("exit", onExit);
+    onData();
+  });
+}
+
+async function sseFrames(interval: number, dataCount: number, timeout: number): Promise<string[]> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeout);
+  const frames: string[] = [];
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  try {
+    const response = await request(`/api/events?token=${encodeURIComponent(token)}&interval=${interval}&scope=all`, { signal: controller.signal });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+    assert.ok(response.body);
+    reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false, "SSE 在预期观察时间内提前关闭");
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let separator: RegExpExecArray | null;
+      while ((separator = /\r?\n\r?\n/.exec(buffer))) {
+        frames.push(buffer.slice(0, separator.index));
+        buffer = buffer.slice(separator.index + separator[0].length);
+      }
+      if (dataCount > 0 && frames.filter((frame) => /^data:/m.test(frame)).length >= dataCount) return frames;
+    }
+  } catch (err) {
+    if (!timedOut || dataCount > 0 || !(err instanceof Error && err.name === "AbortError")) throw err;
+    assert.ok(reader, "暂停模式也必须成功建立 SSE 连接");
+    return frames;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+    if (reader) {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+}
+
+function artifacts(directory: string, prefix: string): string[] {
+  return existsSync(directory) ? readdirSync(directory).filter((name) => name.startsWith(prefix)) : [];
+}
+
+async function waitForArtifacts(directory: string, prefix: string): Promise<string[]> {
+  const deadline = Date.now() + 15000;
+  do {
+    const files = artifacts(directory, prefix);
+    if (files.length) return files;
+    await delay(100);
+  } while (Date.now() < deadline);
+  assert.fail(`等待 ${directory} 中的 ${prefix} 文件超时`);
 }
 
 before(async () => {
   assert.ok(existsSync(CLI), "dist/cli.js 不存在，请先 npm run build");
-  child = spawn(process.execPath, [CLI, "ui", "-p", String(PORT), "--no-open"], {
-    env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome },
-    stdio: "ignore",
+  const requestedPort = await unusedPort();
+  child = spawn(process.execPath, [CLI, "ui", "-p", String(requestedPort), "--no-open", "--no-color"], {
+    cwd: tmpHome,
+    env: childEnv,
+    stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
-  await waitForServer();
-  const html = await (await fetch(`${BASE}/`)).text();
+  childClosed = new Promise<void>((resolve) => child!.once("close", () => resolve()));
+  child.on("error", (err) => { childError = err; });
+  const collect = (chunk: Buffer) => { childOutput = (childOutput + chunk.toString()).slice(-65536); };
+  child.stdout!.on("data", collect);
+  child.stderr!.on("data", collect);
+  base = await waitForAddress(child);
+  port = Number(new URL(base).port);
+  const health = await request("/api/health");
+  assert.equal(health.status, 200);
+  const page = await request("/");
+  assert.equal(page.status, 200);
+  const html = await page.text();
   const match = html.match(/name="devdeck-token"\s+content="([^"]+)"/);
   assert.ok(match, "页面应包含 devdeck token");
   token = match[1]!;
-});
+  const config = await jsonApi<{ configPath: string }>("/api/config");
+  assert.equal(resolve(config.configPath), resolve(tmpHome, ".devdeck.json"), "必须连接到本次测试启动的隔离实例");
+  assert.equal(child.exitCode, null, childOutput);
+  assert.equal(childError, null);
+}, { timeout: 60000 });
 
-after(() => {
-  if (child) child.kill();
-  try {
-    rmSync(tmpHome, { recursive: true, force: true });
-  } catch {
-    /* ignore */
+after(async () => {
+  if (child && childClosed) {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        childClosed,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => { child?.kill("SIGKILL"); reject(new Error("测试控制台退出超时，保留临时目录供排查")); }, 10000);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
-});
+  rmSync(tmpHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}, { timeout: 15000 });
 
 test("E2E: GET / 返回单文件控制台 HTML 与令牌", async () => {
-  const r = await retryFetch(`${BASE}/`);
-  assert.equal(r.status, 200);
-  assert.match(r.headers.get("content-type") ?? "", /text\/html/);
-  assert.match(r.headers.get("content-security-policy") ?? "", /default-src/);
-  const html = await r.text();
+  const response = await request("/");
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type") ?? "", /text\/html/);
+  assert.match(response.headers.get("content-security-policy") ?? "", /default-src/);
+  const html = await response.text();
   assert.ok(html.includes("DevDeck"));
   assert.ok(html.includes("端口监管控制台"));
   assert.match(html, /name="devdeck-token"/);
@@ -97,60 +225,54 @@ test("E2E: GET / 返回单文件控制台 HTML 与令牌", async () => {
 });
 
 test("E2E: favicon 204，避免控制台 404", async () => {
-  const r = await retryFetch(`${BASE}/favicon.ico`);
-  assert.equal(r.status, 204);
+  assert.equal((await request("/favicon.ico")).status, 204);
 });
 
 test("E2E: API 必须携带启动令牌", async () => {
-  const unauth = await retryFetch(`${BASE}/api/config`);
-  assert.equal(unauth.status, 401);
-  const ok = await api("/api/config");
-  assert.equal(ok.status, 200);
-  const data = (await ok.json()) as { config: { favorites: number[] }; configPath: string };
+  assert.equal((await request("/api/config")).status, 401);
+  const data = await jsonApi<{ config: { favorites: number[] }; configPath: string }>("/api/config");
   assert.ok(Array.isArray(data.config.favorites));
-  assert.ok(data.configPath.includes(".devdeck.json"));
+  assert.equal(resolve(data.configPath), resolve(tmpHome, ".devdeck.json"));
 });
 
 test("E2E: 非法 Origin 被拒绝", async () => {
-  const r = await retryFetch(`${BASE}/api/config`, {
-    headers: authHeaders({ Origin: "http://evil.example" }),
-  });
-  assert.equal(r.status, 403);
+  const response = await api("/api/config", { headers: { Origin: "http://evil.example" } });
+  assert.equal(response.status, 403);
 });
 
-test("E2E: GET /api/ports 能扫描到自身控制台端口", async () => {
-  const r = await api("/api/ports?scope=all");
-  assert.equal(r.status, 200);
-  const d = (await r.json()) as {
+test("E2E: GET /api/ports 扫描到本次控制台的端口与 PID", async () => {
+  const data = await jsonApi<{
     ports: Array<{ port: number; pid: number; process: string; protocol: string; firstSeen: number; category: string }>;
     stats: { total: number };
     meta: { durationMs: number; platform: string };
-  };
-  assert.ok(Array.isArray(d.ports));
-  assert.ok(d.ports.length > 0, "端口列表不应为空");
-  assert.ok(d.ports.some((p) => p.port === PORT), `应包含控制台端口 ${PORT}`);
-  assert.equal(typeof d.stats.total, "number");
-  assert.equal(typeof d.meta.durationMs, "number");
-  for (const p of d.ports) {
-    assert.equal(typeof p.port, "number");
-    assert.equal(typeof p.pid, "number");
-    assert.equal(typeof p.process, "string");
-    assert.equal(typeof p.firstSeen, "number");
-    assert.ok(["tcp", "udp"].includes(p.protocol));
-    assert.ok(["dev", "db", "cache", "other"].includes(p.category));
+  }>("/api/ports?scope=all");
+  assert.ok(data.ports.some((entry) => entry.port === port && entry.pid === child!.pid), `应包含本次控制台 ${port}/${child!.pid}`);
+  assert.equal(data.stats.total, data.ports.length);
+  assert.equal(typeof data.meta.durationMs, "number");
+  assert.equal(data.meta.platform, process.platform);
+  for (const entry of data.ports) {
+    assert.equal(typeof entry.port, "number");
+    assert.equal(typeof entry.pid, "number");
+    assert.equal(typeof entry.process, "string");
+    assert.equal(typeof entry.firstSeen, "number");
+    assert.ok(["tcp", "udp"].includes(entry.protocol));
+    assert.ok(["dev", "db", "cache", "other"].includes(entry.category));
   }
 });
 
 test("E2E: GET/PUT /api/config 读写、校验与 Content-Type", async () => {
-  const r2 = await api("/api/config", {
+  const result = await jsonApi<{ ok: boolean; config: { favorites: number[]; interval: number } }>("/api/config", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ favorites: [8080, 8080], interval: 5 }),
   });
-  const c2 = (await r2.json()) as { ok: boolean; config: { favorites: number[]; interval: number } };
-  assert.equal(c2.ok, true);
-  assert.deepEqual(c2.config.favorites, [8080]);
-  assert.equal(c2.config.interval, 5);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.config.favorites, [8080]);
+  assert.equal(result.config.interval, 5);
+  const persisted = JSON.parse(readFileSync(join(tmpHome, ".devdeck.json"), "utf-8"));
+  assert.deepEqual(persisted.favorites, [8080]);
+  const readBack = await jsonApi<{ config: { interval: number } }>("/api/config");
+  assert.equal(readBack.config.interval, 5);
 
   const bad = await api("/api/config", {
     method: "PUT",
@@ -158,14 +280,12 @@ test("E2E: GET/PUT /api/config 读写、校验与 Content-Type", async () => {
     body: JSON.stringify({ webhookUrl: "file:///etc/passwd" }),
   });
   assert.equal(bad.status, 400);
-
   const wrongType = await api("/api/config", {
     method: "PUT",
     headers: { "Content-Type": "text/plain" },
     body: JSON.stringify({ favorites: [] }),
   });
   assert.equal(wrongType.status, 415);
-
   const sameSite = await api("/api/config", {
     method: "PUT",
     headers: { "Content-Type": "application/json", "Sec-Fetch-Site": "same-site" },
@@ -174,203 +294,208 @@ test("E2E: GET/PUT /api/config 读写、校验与 Content-Type", async () => {
   assert.equal(sameSite.status, 403);
 });
 
-test("E2E: POST /api/kill 无令牌 401、text/plain 415、无效 PID 正确失败", async () => {
-  const noToken = await retryFetch(`${BASE}/api/kill`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pids: [999999999] }),
+test("E2E: POST /api/kill 验证鉴权、无效 PID 与本次控制台保护", async () => {
+  const invalidBody = JSON.stringify({ pids: [0] });
+  const noToken = await request("/api/kill", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: invalidBody,
   });
   assert.equal(noToken.status, 401);
-
-  const plain = await retryFetch(`${BASE}/api/kill`, {
-    method: "POST",
-    headers: authHeaders({ "Content-Type": "text/plain" }),
-    body: JSON.stringify({ pids: [999999999] }),
+  const plain = await api("/api/kill", {
+    method: "POST", headers: { "Content-Type": "text/plain" }, body: invalidBody,
   });
   assert.equal(plain.status, 415);
-
-  const invalid = await api("/api/kill", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pids: [999999999] }),
-  });
-  const d = (await invalid.json()) as { ok: boolean; results: Array<{ ok: boolean }> };
-  assert.equal(d.ok, false);
-  assert.equal(d.results[0]?.ok, false);
-
-  const empty = await api("/api/kill", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({}),
-  });
-  const e = (await empty.json()) as { ok: boolean };
-  assert.equal(e.ok, false);
-
-  const protectedPid = await api("/api/kill", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pids: [4] }),
-  });
-  const p = (await protectedPid.json()) as { results: Array<{ ok: boolean; message?: string }> };
-  assert.equal(p.results[0]?.ok, false);
-  assert.match(p.results[0]?.message ?? "", /系统关键进程|不在当前端口扫描/);
-
-  const notListening = await api("/api/kill", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pids: [999998] }),
-  });
-  const n = (await notListening.json()) as { results: Array<{ ok: boolean; message?: string }> };
-  assert.equal(n.results[0]?.ok, false);
-  assert.match(n.results[0]?.message ?? "", /不在当前端口扫描|系统关键进程/);
+  for (const body of [invalidBody, "{}"]) {
+    const invalid = await jsonApi<{ ok: boolean }>("/api/kill", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body,
+    }, 400);
+    assert.equal(invalid.ok, false);
+  }
+  assert.ok(child?.pid);
+  const protectedResult = await jsonApi<{ ok: boolean; results: Array<{ pid: number; ok: boolean; message: string }> }>("/api/kill", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pids: [child.pid] }),
+  }, 207);
+  assert.equal(protectedResult.ok, false);
+  assert.equal(protectedResult.results[0]?.pid, child.pid);
+  assert.equal(protectedResult.results[0]?.ok, false);
+  assert.match(protectedResult.results[0]?.message ?? "", /系统关键进程|自身|控制台/);
+  assert.equal((await request("/api/health")).status, 200);
 });
 
 test("E2E: 未知 API 404", async () => {
-  const r = await api("/api/does-not-exist");
-  assert.equal(r.status, 404);
+  assert.equal((await api("/api/does-not-exist")).status, 404);
 });
 
-test("E2E: 导出 CSV/JSON/MD/HTML/XLS", async () => {
-  const csv = await (await api("/api/export?format=csv&scope=all")).text();
-  assert.ok(csv.includes("port,protocol,address,process,pid"));
-  const json = (await (await api("/api/export?format=json&scope=all")).json()) as { ports: unknown[] };
-  assert.ok(Array.isArray(json.ports));
-  const md = await (await api("/api/export?format=md&scope=all")).text();
-  assert.ok(md.includes("# DevDeck 端口报告"));
-  const html = await (await api("/api/export?format=html&scope=all")).text();
-  assert.ok(html.includes("<!DOCTYPE html>"));
-  const xls = await (await api("/api/export?format=xls&scope=all")).text();
-  assert.ok(xls.includes("Workbook"));
-  assert.ok(xls.includes('encoding="UTF-8"'));
+test("E2E: 导出 CSV/JSON/MD/HTML/XLS 的响应与实际记录", async () => {
+  const formats = [
+    ["csv", /text\/csv/, /port,protocol,address,process,pid/],
+    ["json", /application\/json/, /"ports"/],
+    ["md", /text\/markdown/, /# DevDeck 端口报告/],
+    ["html", /text\/html/, /<!DOCTYPE html>/],
+    ["xls", /application\/vnd\.ms-excel/, /Workbook/],
+  ] as const;
+  for (const [format, contentType, marker] of formats) {
+    const response = await api(`/api/export?format=${format}&scope=all`);
+    assert.equal(response.status, 200, format);
+    assert.match(response.headers.get("content-type") ?? "", contentType);
+    assert.match(response.headers.get("content-disposition") ?? "", new RegExp(`attachment;.*\\.${format}"`));
+    const text = await response.text();
+    assert.match(text, marker);
+    assert.ok(text.includes(String(port)), `${format} 必须包含本次控制台端口`);
+    if (format === "json") {
+      const data = JSON.parse(text) as { ports: Array<{ port: number; pid: number }> };
+      assert.ok(data.ports.some((entry) => entry.port === port && entry.pid === child!.pid));
+    }
+  }
 });
 
 test("E2E: 历史、审计、系统信息、连接统计、扫描统计", async () => {
-  const history = (await (await api("/api/history")).json()) as { events: unknown[] };
+  const history = await jsonApi<{ events: unknown[] }>("/api/history");
   assert.ok(Array.isArray(history.events));
-  const audit = (await (await api("/api/audit")).json()) as { events: unknown[] };
-  assert.ok(Array.isArray(audit.events));
-  const sys = (await (await api("/api/sysinfo")).json()) as { hostname: string; cpuCount: number; totalMemMB: number; processUptimeSec: number };
+  const audit = await jsonApi<{ events: Array<{ action: string }> }>("/api/audit");
+  assert.ok(audit.events.some((entry) => entry.action === "config"), "配置修改必须记录审计");
+  const sys = await jsonApi<{ hostname: string; cpuCount: number; totalMemMB: number; processUptimeSec: number }>("/api/sysinfo");
   assert.equal(typeof sys.hostname, "string");
   assert.ok(sys.cpuCount > 0);
   assert.ok(sys.totalMemMB > 0);
   assert.equal(typeof sys.processUptimeSec, "number");
-  const conn = (await (await api("/api/connections")).json()) as { listening: number };
-  assert.ok(conn.listening > 0);
-  const stats = (await (await api("/api/stats")).json()) as { count: number; recent: number[] };
-  assert.ok(stats.count >= 0);
-  assert.ok(Array.isArray(stats.recent));
+  const connections = await jsonApi<{ listening: number }>("/api/connections");
+  assert.ok(connections.listening > 0);
+  const stats = await jsonApi<{ count: number; recent: number[] }>("/api/stats");
+  assert.ok(stats.count > 0);
+  assert.ok(stats.recent.length > 0);
 });
 
-test("E2E: SSE 正常推送与暂停模式", async () => {
-  const c1 = new AbortController();
-  const r1 = await retryFetch(`${BASE}/api/events?token=${encodeURIComponent(token)}&interval=1&scope=all`, { signal: c1.signal });
-  assert.equal(r1.status, 200);
-  assert.ok((r1.headers.get("content-type") ?? "").includes("text/event-stream"));
-  const one = await firstChunk(r1);
-  await one.reader.cancel();
-  c1.abort();
-  assert.ok(one.text.includes("retry:") || one.text.includes("data:"));
-
-  const c2 = new AbortController();
-  const r2 = await retryFetch(`${BASE}/api/events?token=${encodeURIComponent(token)}&interval=0&scope=all`, { signal: c2.signal });
-  const paused = await firstChunk(r2);
-  assert.ok(paused.text.includes("retry:"));
-  const gotData = await Promise.race([
-    paused.reader.read().then(() => true),
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1200)),
-  ]);
-  await paused.reader.cancel();
-  c2.abort();
-  assert.equal(gotData, false, "暂停模式不应推送 data 帧");
+test("E2E: SSE 连续推送完整 JSON data 帧", async () => {
+  const frames = await sseFrames(1, 2, 20000);
+  const payloads = frames.filter((frame) => /^data:/m.test(frame));
+  assert.ok(payloads.length >= 2, "握手 retry 帧不能代替实时数据");
+  for (const frame of payloads) {
+    const payload = frame.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
+    const data = JSON.parse(payload) as { ports: Array<{ port: number; pid: number }>; meta: { scope: string }; stats: { total: number } };
+    assert.ok(data.ports.some((entry) => entry.port === port && entry.pid === child!.pid));
+    assert.equal(data.meta.scope, "all");
+    assert.equal(data.stats.total, data.ports.length);
+  }
 });
 
-test("E2E: probe 本机/批量/非法 host", async () => {
-  const self = (await (await api(`/api/probe?host=127.0.0.1&port=${PORT}`)).json()) as { ok: boolean; port: number };
+test("E2E: SSE 暂停期间所有分块均不得含 data 帧", async () => {
+  const frames = await sseFrames(0, 0, 1500);
+  assert.ok(frames.some((frame) => /^retry:/m.test(frame)));
+  assert.ok(frames.every((frame) => !/^data:/m.test(frame)), "包括握手所在首块在内均不能推送 data");
+});
+
+test("E2E: probe 本机、批量与非法 host", async () => {
+  const self = await jsonApi<{ ok: boolean; port: number }>(`/api/probe?host=127.0.0.1&port=${port}`);
   assert.equal(self.ok, true);
-  assert.equal(self.port, PORT);
-  const batch = (await (await api(`/api/probe?host=127.0.0.1&ports=${PORT},59999`)).json()) as { results: Array<{ port: number; ok: boolean }> };
+  assert.equal(self.port, port);
+  const freePort = await unusedPort();
+  const batch = await jsonApi<{ results: Array<{ port: number; ok: boolean }> }>(`/api/probe?host=127.0.0.1&ports=${port},${freePort}`);
   assert.equal(batch.results.length, 2);
-  assert.equal(batch.results.find((x) => x.port === PORT)?.ok, true);
-  const bad = await api("/api/probe?host=bad%20host&ports=1");
-  assert.equal(bad.status, 400);
+  assert.equal(batch.results.find((entry) => entry.port === port)?.ok, true);
+  assert.equal(batch.results.find((entry) => entry.port === freePort)?.ok, false);
+  assert.equal((await api("/api/probe?host=bad%20host&ports=1")).status, 400);
 });
 
 test("E2E: suggest-port 与 export-history", async () => {
-  const suggest = (await (await api("/api/suggest-port?port=59999")).json()) as { available: boolean; suggestion: number };
+  const occupied = await jsonApi<{ available: boolean; suggestion: number }>(`/api/suggest-port?port=${port}`);
+  assert.equal(occupied.available, false);
+  assert.notEqual(occupied.suggestion, port);
+  const freePort = await unusedPort();
+  const suggest = await jsonApi<{ available: boolean; suggestion: number }>(`/api/suggest-port?port=${freePort}`);
   assert.equal(suggest.available, true);
-  const range = (await (await api("/api/suggest-port?start=59000&end=59010")).json()) as { free: number[] };
-  assert.ok(range.free.length > 0);
-  const historyCsv = await (await api("/api/export-history?format=csv")).text();
-  assert.ok(historyCsv.includes("time,type,port,protocol,address,pid,process"));
+  assert.equal(suggest.suggestion, freePort);
+  const start = Math.max(1, freePort - 1);
+  const end = Math.min(65535, freePort + 1);
+  const range = await jsonApi<{ free: number[] }>(`/api/suggest-port?start=${start}&end=${end}&count=3`);
+  assert.ok(range.free.includes(freePort));
+  assert.ok(range.free.every((entry) => entry >= start && entry <= end && entry !== port));
+  const response = await api("/api/export-history?format=csv");
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type") ?? "", /text\/csv/);
+  assert.ok((await response.text()).includes("time,type,port,protocol,address,pid,process"));
 });
 
-test("E2E: 定时快照与报告独立生效并落盘", async () => {
-  const set = await api("/api/config", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ snapshotInterval: 1, reportInterval: 1 }),
-  });
-  assert.equal(set.status, 200);
-  await new Promise((r) => setTimeout(r, 1800));
-  assert.ok(existsSync(join(tmpHome, ".devdeck-snapshots")), "快照目录应创建");
-  assert.ok(existsSync(join(tmpHome, ".devdeck-reports")), "报告目录应创建");
-  assert.ok(readdirSync(join(tmpHome, ".devdeck-snapshots")).some((f) => f.startsWith("snap-")));
-  assert.ok(readdirSync(join(tmpHome, ".devdeck-reports")).some((f) => f.startsWith("health-")));
-  await api("/api/config", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ snapshotInterval: 0, reportInterval: 0 }),
-  });
+test("E2E: 定时快照与报告分别启用并写入有效内容", async () => {
+  const snapshots = join(tmpHome, ".devdeck-snapshots");
+  const reports = join(tmpHome, ".devdeck-reports");
+  try {
+    await jsonApi("/api/config", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshotInterval: 1, reportInterval: 0 }),
+    });
+    const snapshotFiles = await waitForArtifacts(snapshots, "snap-");
+    const snapshot = JSON.parse(readFileSync(join(snapshots, snapshotFiles[0]!), "utf-8")) as { entries: Array<{ port: number }> };
+    assert.ok(snapshot.entries.some((entry) => entry.port === port));
+    assert.equal(artifacts(reports, "health-").length, 0, "关闭的报告定时器不得落盘");
+    await jsonApi("/api/config", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshotInterval: 0, reportInterval: 1 }),
+    });
+    const reportFiles = await waitForArtifacts(reports, "health-");
+    const report = JSON.parse(readFileSync(join(reports, reportFiles[0]!), "utf-8")) as { total: number; healthScore: number };
+    assert.ok(report.total > 0);
+    assert.ok(report.healthScore >= 0 && report.healthScore <= 100);
+    const snapshotCount = artifacts(snapshots, "snap-").length;
+    await delay(1200);
+    assert.equal(artifacts(snapshots, "snap-").length, snapshotCount, "停用快照后不得继续定时生成");
+  } finally {
+    await jsonApi("/api/config", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshotInterval: 0, reportInterval: 0 }),
+    });
+  }
 });
 
 test("E2E: health 无令牌可用", async () => {
-  const r = await retryFetch(`${BASE}/api/health`);
-  assert.equal(r.status, 200);
-  const d = (await r.json()) as { ok: boolean; uptime: number };
-  assert.equal(d.ok, true);
-  assert.equal(typeof d.uptime, "number");
+  const response = await request("/api/health");
+  assert.equal(response.status, 200);
+  const data = await response.json() as { ok: boolean; uptime: number };
+  assert.equal(data.ok, true);
+  assert.equal(typeof data.uptime, "number");
 });
 
-test("E2E: CLI scan/version/export/check/kill-port/free", () => {
-  const scan = spawnSync(process.execPath, [CLI, "scan", "--all", "--no-color"], { encoding: "utf-8", timeout: 30000 });
-  assert.equal(scan.status, 0);
-  assert.ok((scan.stdout ?? "").includes("DevDeck"));
-  assert.ok((scan.stdout ?? "").includes(String(PORT)), `CLI scan 应包含 ${PORT}`);
+test("E2E: CLI scan/version 使用隔离主目录和包版本", async () => {
+  const scan = await runCli(["scan", "--all", "--json", "--no-color"]);
+  assert.equal(scan.code, 0, scan.stderr);
+  const entries = JSON.parse(scan.stdout) as Array<{ port: number; pid: number }>;
+  assert.ok(entries.some((entry) => entry.port === port && entry.pid === child!.pid));
+  const version = await runCli(["version"]);
+  assert.equal(version.code, 0, version.stderr);
+  assert.equal(version.stdout.trim(), `DevDeck v${VERSION}`);
+});
 
-  const version = spawnSync(process.execPath, [CLI, "version"], { encoding: "utf-8", timeout: 15000 });
-  assert.equal(version.status, 0);
-  assert.match(version.stdout ?? "", /DevDeck v0\.8\.0/);
+test("E2E: CLI export 产物位于测试临时目录", async () => {
+  const out = join(tmpHome, "ports.csv");
+  const result = await runCli(["export", "--all", "--out", out]);
+  assert.equal(result.code, 0, result.stderr);
+  const csv = readFileSync(out, "utf-8");
+  assert.ok(csv.includes("port,protocol,address,process,pid"));
+  assert.ok(csv.includes(String(port)));
+});
 
-  const out = join(tmpdir(), `devdeck-export-${Date.now()}.csv`);
-  const exp = spawnSync(process.execPath, [CLI, "export", "--all", "--out", out], { encoding: "utf-8", timeout: 30000 });
-  assert.equal(exp.status, 0);
-  assert.ok(existsSync(out));
-  assert.ok(readFileSync(out, "utf-8").includes("port,protocol,address,process,pid"));
-  rmSync(out, { force: true });
+test("E2E: CLI check/free 使用动态端口", async () => {
+  const occupied = await runCli(["check", String(port)]);
+  assert.equal(occupied.code, 1, occupied.stderr);
+  assert.ok(occupied.stdout.includes("被占用"));
+  const freePort = await unusedPort();
+  const free = await runCli(["check", String(freePort)]);
+  assert.equal(free.code, 0, free.stderr);
+  assert.ok(free.stdout.includes("空闲"));
+  const range = await runCli(["free", String(Math.max(1, freePort - 1)), String(Math.min(65535, freePort + 1))]);
+  assert.equal(range.code, 0, range.stderr);
+  assert.ok(range.stdout.split(/[\s,]+/).includes(String(freePort)));
+});
 
-  const occupied = spawnSync(process.execPath, [CLI, "check", String(PORT)], { encoding: "utf-8", timeout: 30000 });
-  assert.equal(occupied.status, 1);
-  assert.ok((occupied.stdout ?? "").includes("被占用"));
-
-  const free = spawnSync(process.execPath, [CLI, "check", "59999"], { encoding: "utf-8", timeout: 30000 });
-  assert.equal(free.status, 0);
-  assert.ok((free.stdout ?? "").includes("空闲"));
-
-  const killMissing = spawnSync(process.execPath, [CLI, "kill-port", "59999"], { encoding: "utf-8", timeout: 30000 });
-  assert.equal(killMissing.status, 1);
-  assert.ok((killMissing.stderr || killMissing.stdout).includes("未被监听"));
-
-  const range = spawnSync(process.execPath, [CLI, "free", "59000", "59010"], { encoding: "utf-8", timeout: 30000 });
-  assert.equal(range.status, 0);
-  assert.ok((range.stdout ?? "").includes("空闲"));
+test("E2E: CLI kill-port 缺少参数时仅返回用法", async () => {
+  const result = await runCli(["kill-port"]);
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr + result.stdout, /用法/);
 });
 
 test("E2E: config customPorts 去重过滤与 Webhook 校验", async () => {
-  const r = await api("/api/config", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
+  const data = await jsonApi<{ config: { customPorts: number[] } }>("/api/config", {
+    method: "PUT", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ customPorts: [1, 2, 2, 99999], webhookUrl: "" }),
   });
-  const d = (await r.json()) as { config: { customPorts: number[] } };
-  assert.deepEqual(d.config.customPorts, [1, 2]);
+  assert.deepEqual(data.config.customPorts, [1, 2]);
 });

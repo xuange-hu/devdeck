@@ -2,11 +2,11 @@
 import { promisify } from "node:util";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { startServer } from "./core/server.js";
 import { killPort, listAllListening, listDevPorts, type PortEntry } from "./core/ports.js";
 import { toCsv, toMarkdown, toHtml, toExcelXml } from "./core/serialize.js";
-import { dispWidth, pad } from "./core/text.js";
+import { dispWidth, pad, terminalText } from "./core/text.js";
 
 const exec = promisify(execFile);
 const HERE = (() => {
@@ -27,6 +27,8 @@ interface Flags {
   json: boolean;
   tree: boolean;
   unknown: string[];
+  positionals: string[];
+  provided: string[];
 }
 
 const ANSI = {
@@ -49,7 +51,7 @@ function color(text: string, c: ColorName): string {
   return USE_COLOR ? ANSI[c] + text + ANSI.reset : text;
 }
 
-const FALLBACK_VERSION = "0.1.0";
+const FALLBACK_VERSION = "0.8.0";
 
 // 构建期由 esbuild define 注入；SEA 单文件里没有 package.json，靠它拿到真实版本
 declare const __DEVDECK_VERSION__: string | undefined;
@@ -68,36 +70,109 @@ function getVersion(): string {
   return FALLBACK_VERSION;
 }
 
+class UsageError extends Error {
+  override name = "UsageError";
+}
+
+function parseDecimal(value: string, label: string, max: number): number {
+  if (!/^\d+$/.test(value)) throw new UsageError(`无效${label}: ${value}`);
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n <= 0 || n > max) throw new UsageError(`无效${label}: ${value}`);
+  return n;
+}
+
+function positionalNumbers(args: string[], count: number, usage: string): number[] {
+  if (args.length !== count || args.some((value) => !/^\d+$/.test(value))) throw new UsageError(`用法: ${usage}`);
+  return args.map((value) => parseDecimal(value, "数字", 65535));
+}
+
+function validateCommand(command: string, flags: Flags): void {
+  if (flags.unknown.length > 0) throw new UsageError(`未知选项: ${flags.unknown.join(" ")}`);
+  const common = ["--no-color"];
+  const allowedByCommand: Record<string, string[]> = {
+    ui: [...common, "--port", "-p", "--no-open"],
+    start: [...common, "--port", "-p", "--no-open"],
+    scan: [...common, "--all", "-a", "--json"],
+    list: [...common, "--all", "-a", "--json"],
+    watch: [...common, "--all", "-a", "--interval", "-i"],
+    find: [...common, "--all", "-a"],
+    export: [...common, "--all", "-a", "--format", "-f", "--out", "-o"],
+    free: common,
+    check: common,
+    "kill-port": common,
+    kill: [...common, "--tree"],
+    help: common,
+    "--help": common,
+    "-h": common,
+    version: common,
+    "--version": common,
+    "-v": common,
+  };
+  const allowed = allowedByCommand[command];
+  if (!allowed) throw new UsageError(`未知命令: ${command}`);
+  const disallowed = flags.provided.filter((arg) => !allowed.includes(arg));
+  if (disallowed.length > 0) throw new UsageError(`选项 ${disallowed.join(" ")} 不能用于 ${command}`);
+  const expected = command === "find" ? "1" : command === "free" ? "2" : command === "check" ? "1" : command === "kill-port" || command === "kill" ? "至少 1" : "0";
+  const min = command === "kill-port" || command === "kill" ? 1 : Number(expected);
+  if (flags.positionals.length < min || (min === Number(expected) && flags.positionals.length !== Number(expected))) {
+    const usage = command === "find" ? "devdeck find <端口|进程名|服务名>" : command === "free" ? "devdeck free <起> <止>" : command === "check" ? "devdeck check <端口>" : command === "kill-port" ? "devdeck kill-port <端口> [端口...]" : command === "kill" ? "devdeck kill <pid> [pid...]" : `devdeck ${command}`;
+    throw new UsageError(`用法: ${usage}`);
+  }
+}
+
 function parseFlags(args: string[]): Flags {
-  const flags: Flags = { noOpen: false, all: false, json: false, tree: false, unknown: [] };
+  const flags: Flags = { noOpen: false, all: false, json: false, tree: false, unknown: [], positionals: [], provided: [] };
+  function fail(message: string): never { throw new UsageError(message); }
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
+    const arg = args[i] ?? "";
     if (arg === "--port" || arg === "-p") {
-      const value = Number(args[i + 1]);
-      if (Number.isInteger(value) && value > 0 && value < 65536) flags.port = value;
+      const raw = args[i + 1];
+      if (!raw || raw.startsWith("-")) fail(`选项 ${arg} 需要端口参数`);
+      const value = Number(raw);
+      if (!/^\d+$/.test(raw) || !Number.isInteger(value) || value <= 0 || value > 65535) fail(`无效端口: ${raw}`);
+      flags.port = value;
+      flags.provided.push(arg);
       i++;
     } else if (arg === "--interval" || arg === "-i") {
-      const value = Number(args[i + 1]);
-      if (Number.isFinite(value) && value >= 0.5 && value <= 60) flags.interval = value;
+      const raw = args[i + 1];
+      if (!raw || raw.startsWith("-")) fail(`选项 ${arg} 需要秒数参数`);
+      const value = Number(raw);
+      if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(raw) || !Number.isFinite(value) || value < 0.5 || value > 60) fail(`无效刷新间隔: ${raw}（范围 0.5-60 秒）`);
+      flags.interval = value;
+      flags.provided.push(arg);
       i++;
     } else if (arg === "--format" || arg === "-f") {
-      flags.format = args[i + 1];
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) fail(`选项 ${arg} 需要格式参数`);
+      if (!["csv", "json", "md", "html", "xls"].includes(value)) fail(`不支持的导出格式: ${value}`);
+      flags.format = value;
+      flags.provided.push(arg);
       i++;
     } else if (arg === "--out" || arg === "-o") {
-      flags.out = args[i + 1];
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) fail(`选项 ${arg} 需要路径参数`);
+      flags.out = value;
+      flags.provided.push(arg);
       i++;
     } else if (arg === "--no-open") {
       flags.noOpen = true;
+      flags.provided.push(arg);
     } else if (arg === "--all" || arg === "-a") {
       flags.all = true;
+      flags.provided.push(arg);
     } else if (arg === "--json") {
       flags.json = true;
+      flags.provided.push(arg);
     } else if (arg === "--tree") {
       flags.tree = true;
+      flags.provided.push(arg);
     } else if (arg === "--no-color") {
       USE_COLOR = false;
+      flags.provided.push(arg);
     } else if (arg && arg.startsWith("-")) {
       flags.unknown.push(arg);
+    } else if (arg) {
+      flags.positionals.push(arg);
     }
   }
   return flags;
@@ -153,10 +228,10 @@ function renderTable(entries: PortEntry[], title: string, newPorts?: Set<number>
   const body = entries.map((e) => [
     String(e.port),
     catName[e.category] ?? e.category,
-    e.label,
-    e.process,
+    terminalText(e.label),
+    terminalText(e.process),
     String(e.pid),
-    e.mem ? `${Math.round(e.mem / 1024)} MB` : "—",
+    e.mem != null ? `${Math.round(e.mem / 1024)} MB` : "—",
   ]);
   const widths = head.map((h, i) =>
     Math.max(dispWidth(h), ...body.map((r) => dispWidth(r[i] ?? "")), i === 0 ? 6 : 0),
@@ -211,7 +286,9 @@ async function cmdWatch(flags: Flags): Promise<void> {
       const current = new Set(entries.map((e) => e.port));
       if (process.stdout.isTTY) process.stdout.write("\x1b[2J\x1b[H");
       const now = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-      renderTable(entries, `⬢ DevDeck 实时监控  ${now}  · 每 ${interval}s 刷新  · Ctrl+C 退出`, prev);
+      const previous = prev;
+      const added = previous ? new Set([...current].filter((port) => !previous.has(port))) : null;
+      renderTable(entries, `⬢ DevDeck 实时监控  ${now}  · 每 ${interval}s 刷新  · Ctrl+C 退出`, added);
       prev = current;
       console.log("");
       console.log(summarize(entries, flags.all));
@@ -243,11 +320,10 @@ async function cmdFind(query: string, flags: Flags): Promise<void> {
   const kw = query.toLowerCase();
   const matched = entries.filter(
     (e) =>
-      String(e.port) === kw ||
       String(e.port).includes(kw) ||
       e.process.toLowerCase().includes(kw) ||
       e.label.toLowerCase().includes(kw),
-  );
+  ).sort((a, b) => a.port - b.port || a.protocol.localeCompare(b.protocol) || (a.address ?? "").localeCompare(b.address ?? "") || a.pid - b.pid);
   if (matched.length === 0) {
     console.log(color(`未找到匹配「${query}」的监听端口`, "yellow"));
     if (!flags.all) console.log(color("提示: 加 --all 可在全部端口中查找", "dim"));
@@ -258,7 +334,7 @@ async function cmdFind(query: string, flags: Flags): Promise<void> {
 
 async function cmdExport(flags: Flags): Promise<void> {
   const entries = flags.all ? await listAllListening() : await listDevPorts();
-  const format = flags.format === "json" ? "json" : flags.format === "md" ? "md" : flags.format === "html" ? "html" : flags.format === "xls" ? "xls" : "csv";
+  const format = flags.format ?? "csv";
   let content: string;
   if (format === "json") {
     content = JSON.stringify(entries, null, 2);
@@ -273,13 +349,14 @@ async function cmdExport(flags: Flags): Promise<void> {
   }
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
   const out = flags.out ?? `devdeck-ports-${stamp}.${format}`;
-  mkdirSync(dirname(out), { recursive: true });
-  writeFileSync(out, content, "utf-8");
+  const resolvedOut = resolve(process.cwd(), out);
+  mkdirSync(dirname(resolvedOut), { recursive: true });
+  writeFileSync(resolvedOut, content, { encoding: "utf-8", flag: "w" });
   console.log(color("✓", "green") + ` 已导出 ${entries.length} 条端口记录 → ${out}`);
 }
 
 async function cmdFree(start: number, end: number): Promise<void> {
-  if (!Number.isInteger(start) || !Number.isInteger(end) || end <= start || start < 1 || end > 65535) {
+  if (!Number.isInteger(start) || !Number.isInteger(end) || end < start || start < 1 || end > 65535) {
     console.error("用法: devdeck free <起> <止>   （示例: devdeck free 8000 8100）");
     process.exitCode = 2;
     return;
@@ -321,14 +398,16 @@ async function cmdCheck(query: string): Promise<void> {
 }
 
 async function cmdKillByPort(ports: string[]): Promise<void> {
-  if (ports.length === 0) {
+  if (ports.length === 0 || ports.some((raw) => !/^\d+$/.test(raw))) {
     console.error("用法: devdeck kill-port <端口> [端口...]");
-    process.exitCode = 1;
+    process.exitCode = 2;
     return;
   }
+  ports.forEach((raw) => parseDecimal(raw, "端口", 65535));
   const entries = await listAllListening();
   let failed = 0;
-  for (const raw of ports) {
+  const terminated = new Set<number>();
+  for (const raw of [...new Set(ports.map(Number).map(String))]) {
     const port = Number(raw);
     const hits = entries.filter((e) => e.port === port);
     if (hits.length === 0) {
@@ -343,9 +422,11 @@ async function cmdKillByPort(ports: string[]): Promise<void> {
       continue;
     }
     for (const pid of pids) {
+      if (terminated.has(pid)) continue;
       const processName = hits.find((e) => e.pid === pid)?.process ?? "unknown";
       try {
         await killPort(pid);
+        terminated.add(pid);
         console.log(color("✓", "green") + ` 端口 ${port}（${processName}，PID ${pid}）已终止`);
       } catch (err) {
         failed++;
@@ -358,13 +439,14 @@ async function cmdKillByPort(ports: string[]): Promise<void> {
 }
 
 async function cmdKill(pids: string[], tree = false): Promise<void> {
-  if (pids.length === 0) {
+  if (pids.length === 0 || pids.some((raw) => !/^\d+$/.test(raw))) {
     console.error("用法: devdeck kill <pid> [pid...]");
-    process.exitCode = 1;
+    process.exitCode = 2;
     return;
   }
+  pids.forEach((raw) => parseDecimal(raw, "PID", 2147483647));
   let failed = 0;
-  for (const raw of pids) {
+  for (const raw of [...new Set(pids.map(Number).map(String))]) {
     const pid = Number(raw);
     try {
       await killPort(pid, tree);
@@ -414,12 +496,12 @@ async function cmdUi(flags: Flags): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const [cmd, ...rest] = process.argv.slice(2);
+  const [rawCmd, ...rest] = process.argv.slice(2);
+  const cmd = rawCmd ?? "ui";
   const flags = parseFlags(rest);
-  if (flags.unknown.length > 0) {
-    console.error(`忽略未知选项: ${flags.unknown.join(" ")}`);
-  }
-  switch (cmd ?? "ui") {
+  const canonical = cmd === "start" ? "start" : cmd === "list" ? "list" : cmd;
+  validateCommand(canonical, flags);
+  switch (cmd) {
     case "ui":
     case "start":
       await cmdUi(flags);
@@ -431,33 +513,26 @@ async function main(): Promise<void> {
     case "watch":
       await cmdWatch(flags);
       break;
-    case "find": {
-      const query = rest.find((a) => !a.startsWith("-")) ?? "";
-      await cmdFind(query, flags);
+    case "find":
+      await cmdFind(flags.positionals[0]!, flags);
       break;
-    }
     case "export":
       await cmdExport(flags);
       break;
     case "free": {
-      const a = Number(rest.find((x) => !x.startsWith("-")) ?? 0);
-      const b = Number(rest.filter((x) => !x.startsWith("-"))[1] ?? 0);
-      await cmdFree(a, b);
+      const [a, b] = positionalNumbers(flags.positionals, 2, "devdeck free <起> <止>");
+      await cmdFree(a!, b!);
       break;
     }
-    case "check": {
-      const q = rest.find((a) => !a.startsWith("-")) ?? "";
-      await cmdCheck(q);
+    case "check":
+      await cmdCheck(String(parseDecimal(flags.positionals[0]!, "端口", 65535)));
       break;
-    }
     case "kill-port":
-    await cmdKillByPort(rest.filter((a) => !a.startsWith("-")));
+      await cmdKillByPort(flags.positionals);
       break;
-    case "kill": {
-      const pids = rest.filter((a) => !a.startsWith("-"));
-      await cmdKill(pids, flags.tree);
+    case "kill":
+      await cmdKill(flags.positionals, flags.tree);
       break;
-    }
     case "help":
     case "--help":
     case "-h":
@@ -469,9 +544,7 @@ async function main(): Promise<void> {
       console.log(`DevDeck v${getVersion()}`);
       break;
     default:
-      console.error(`未知命令: ${cmd}\n`);
-      console.log(HELP);
-      process.exitCode = 1;
+      throw new UsageError(`未知命令: ${cmd}`);
   }
 }
 
@@ -486,6 +559,11 @@ process.on("unhandledRejection", (reason) => {
 
 main().catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err);
-  console.error(`执行出错: ${message}`);
-  process.exit(1);
+  if (err instanceof UsageError) {
+    console.error(message);
+    process.exitCode = 2;
+  } else {
+    console.error(`执行出错: ${message}`);
+    process.exitCode = 1;
+  }
 });

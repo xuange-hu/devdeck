@@ -18,12 +18,18 @@
     "network"
   ],
   "activationEvents": [
+    "onStartupFinished",
     "onCommand:devdeck.openConsole",
     "onCommand:devdeck.stopConsole",
     "onCommand:devdeck.scanPorts",
     "onCommand:devdeck.killPort"
   ],
   "main": "./extension.js",
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": { "supported": false }
+  },
   "contributes": {
     "commands": [
       {
@@ -53,10 +59,13 @@
         "devdeck.executable": {
           "type": "string",
           "default": "devdeck",
-          "description": "devdeck 可执行文件路径；默认使用 PATH 中的 devdeck，若工作区存在 dist/cli.js 则自动回退到本地构建产物"
+          "description": "devdeck 可执行文件或 CLI JavaScript 文件的完整路径；默认优先使用可信 DevDeck 工作区的构建产物，再查找 PATH 中的 devdeck。Windows npm 标准 shim 会解析为 JavaScript 入口，不执行任意批处理命令。",
+          "scope": "machine"
         },
         "devdeck.port": {
-          "type": "number",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
           "default": 7676,
           "description": "Web 控制台端口"
         }

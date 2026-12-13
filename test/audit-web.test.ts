@@ -34,3 +34,20 @@ test('Web imported listener fields are normalized',()=>{
  const row=run('normalizePortEntry',[{port:8080,pid:-1,mem:Infinity,process:{},category:'<img>'}],['validPort']) as Record<string,unknown>;
  assert.equal(row.pid,0);assert.equal(row.mem,0);assert.equal(row.process,'unknown');assert.equal(row.category,'other');
 });
+test('Web alerts evaluate every listening port, not only the current scope',()=>{
+ const scoped={meta:{listening:[{port:9999,pid:5,process:'x'},{port:'bad'},null]},ports:[{port:8080,pid:1,process:'y'}]};
+ const full=run('alertSource',[scoped]) as Array<{port:number}>;
+ assert.equal(full.length,1);assert.equal(full[0]?.port,9999);
+ const fallback=run('alertSource',[{ports:[{port:8080,pid:1,process:'y'}]}]) as Array<{port:number}>;
+ assert.equal(fallback.length,1);assert.equal(fallback[0]?.port,8080);
+});
+test('Web CSV export matches the backend formula guard',()=>{
+ for(const value of ['=1+1',' +SUM(A1)','\t@SUM(A1)','\ufeff-1','%x','|x']) assert.ok((run('csvCell',[value]) as string).includes("'"));
+ assert.equal(run('csvCell',['a,b"']),'"a,b"""');
+ assert.equal(run('csvCell',['plain']),'plain');
+});
+test('Web refresh interval option stays translatable',()=>{
+ assert.doesNotMatch(script,/option\.textContent = value === "0" \? t\("已暂停"\) : value \+ " 秒"/);
+ assert.match(script,/DICT\[zhText\]/);
+ assert.match(script,/label\.__zh = zhText/);
+});

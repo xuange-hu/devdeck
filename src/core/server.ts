@@ -215,7 +215,7 @@ function loadLastPorts(): { map: Map<string, PortEntry>; loaded: boolean } {
     }
     const protocol = e.protocol === "udp" ? "udp" : "tcp";
     const address = typeof e.address === "string" ? e.address : undefined;
-    map.set(entryKey({ port: e.port, protocol, address }), {
+    map.set(entryKey({ port: e.port, protocol, address, pid: e.pid }), {
       port: e.port,
       pid: e.pid,
       process: e.process,
@@ -615,6 +615,11 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
       .map((e) => ({ ...e, firstSeen: firstSeen.get(e.port) ?? scan.at }));
   }
 
+  // 告警端口不随范围与忽略列表变化，因此必须单独给出全量监听摘要。
+  function listeningSummary(scan: ScanCache): Array<{ port: number; pid: number; process: string }> {
+    return scan.all.map((e) => ({ port: e.port, pid: e.pid, process: e.process }));
+  }
+
   async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     if (!apiAccess(req, res, url, token)) return;
     const path = url.pathname;
@@ -634,6 +639,7 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
           durationMs: scan.durationMs,
           timestamp: scan.at,
           platform: process.platform,
+          listening: listeningSummary(scan),
         },
       });
       return;
@@ -677,6 +683,7 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
               durationMs: scan.durationMs,
               timestamp: scan.at,
               platform: process.platform,
+              listening: listeningSummary(scan),
             },
           });
         } catch {
@@ -696,6 +703,7 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
         sseClients = Math.max(0, sseClients - 1);
         if (timer) clearInterval(timer);
         clearInterval(heartbeat);
+        server.off("close", close);
         try {
           res.end();
         } catch {

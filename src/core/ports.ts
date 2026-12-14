@@ -102,8 +102,11 @@ export function metaFor(port: number): { category: PortCategory; label: string }
   return { category: "other", label: "其他服务" };
 }
 
+// netstat / ss / lsof 在连接数很多的机器上输出可远超 Node 默认的 1 MiB 上限，必须显式放宽。
+const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
+
 function execTimeout(cmd: string, args: string[], timeout = 8000) {
-  return exec(cmd, args, { timeout, windowsHide: true });
+  return exec(cmd, args, { timeout, windowsHide: true, maxBuffer: EXEC_MAX_BUFFER });
 }
 
 function splitLocal(value: string): { address: string; port: number } {
@@ -128,12 +131,15 @@ function dedupe(entries: PortEntry[]): PortEntry[] {
 
 let procCache: { at: number; map: Map<number, ProcInfo> } | null = null;
 let procInflight: Promise<Map<number, ProcInfo>> | null = null;
+let procFailedAt = 0;
 const PROC_CACHE_TTL = 10000;
+const PROC_FAIL_CACHE_TTL = 5000;
 const PS_PROC_SCRIPT =
   'Get-Process | ForEach-Object { "$($_.Id)|$($_.ProcessName)|$($_.WorkingSet64)|$($_.CPU)|$($_.Path)" }';
 
 async function getProcMap(): Promise<Map<number, ProcInfo>> {
   if (procCache && Date.now() - procCache.at < PROC_CACHE_TTL) return procCache.map;
+  if (procFailedAt && Date.now() - procFailedAt < PROC_FAIL_CACHE_TTL) return new Map();
   if (procInflight) return procInflight;
   procInflight = (async () => {
     const map = new Map<number, ProcInfo>();
@@ -161,8 +167,10 @@ async function getProcMap(): Promise<Map<number, ProcInfo>> {
         });
       }
       procCache = { at: Date.now(), map };
+      procFailedAt = 0;
     } catch {
-      /* 枚举失败时保留空表，进程名回退 unknown */
+      // 失败也要短时记住，避免每次扫描都重新拉起 30 秒超时的子进程。
+      procFailedAt = Date.now();
     }
     return map;
   })().finally(() => {

@@ -835,7 +835,11 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
       if (!Array.from(sel.options).some(function (option) { return option.value === value; })) {
         var option = document.createElement("option");
         option.value = value;
-        option.textContent = value === "0" ? t("已暂停") : value + " 秒";
+        var zhText = value === "0" ? "已暂停" : value + " 秒";
+        if (value !== "0" && !DICT[zhText]) DICT[zhText] = value + "s";
+        var label = document.createTextNode(t(zhText));
+        label.__zh = zhText;
+        option.appendChild(label);
         sel.appendChild(option);
       }
       sel.value = value;
@@ -903,6 +907,21 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
       } catch (e) {}
     }
     toast(tt("告警：端口 " + p.port + " 被 " + p.process + " 占用", "Alert: port " + p.port + " occupied by " + p.process), "error");
+  }
+  // 告警端口不应受当前范围与忽略列表影响，因此优先使用服务端给出的全量监听摘要。
+  function alertSource(data) {
+    var listening = data.meta && Array.isArray(data.meta.listening) ? data.meta.listening : null;
+    if (!listening) return data.ports;
+    return listening.filter(function (p) {
+      return p && Number.isInteger(p.port) && p.port > 0 && p.port < 65536 && typeof p.process === "string";
+    });
+  }
+  // 与服务端 csvEscape 保持同一套转义规则，保证两条导出路径结果一致。
+  function csvCell(v) {
+    var text = String(v);
+    text = text.replace(/[\r\n]+/g, " ").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ");
+    if (/^[\u0000-\u0020\ufeff]*[=+\-@%|]/.test(text)) text = "'" + text;
+    return /[",\r\n\t]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
   }
   function checkAlerts(ports) {
     var map = new Map();
@@ -986,7 +1005,7 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
     var avg = known.length ? Math.round(known.reduce(function (a, b) { return a + b; }, 0) / known.length) : 100;
     state.trendHealth.push(avg);
     if (state.trendHealth.length > 60) state.trendHealth.shift();
-    checkAlerts(data.ports);
+    checkAlerts(alertSource(data));
     checkMemThreshold(data.ports);
     checkMemLeak(data.ports);
     var banner = $("errorBanner");
@@ -2127,11 +2146,7 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
       var header = "port,protocol,address,process,pid,memory_kb,category,label,note,favorite";
       var rows = list.map(function (p) {
         var note = typeof notes[p.port] === "string" ? notes[p.port] : "";
-        return [p.port, p.protocol || "tcp", p.address || "", p.process, p.pid, p.mem || "", p.category, p.label, note, state.config.favorites.indexOf(p.port) >= 0].map(function (v) {
-          var text = String(v);
-          if (/^[=+\-@\t]/.test(text)) text = "'" + text;
-          return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
-        }).join(",");
+        return [p.port, p.protocol || "tcp", p.address || "", p.process, p.pid, p.mem || "", p.category, p.label, note, state.config.favorites.indexOf(p.port) >= 0].map(csvCell).join(",");
       });
       download("devdeck-portlist-" + Date.now() + ".csv", "\uFEFF" + [header, ...rows].join("\r\n"), "text/csv;charset=utf-8");
       toast(tt("已导出当前列表", "Current list exported"), "success");

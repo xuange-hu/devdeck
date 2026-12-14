@@ -499,3 +499,107 @@ test("E2E: config customPorts 去重过滤与 Webhook 校验", async () => {
   });
   assert.deepEqual(data.config.customPorts, [1, 2]);
 });
+
+test("E2E: 告警数据源包含全部监听端口且不受忽略列表影响", async () => {
+  const before = await jsonApi<{
+    ports: Array<{ port: number }>;
+    meta: { listening: Array<{ port: number; pid: number; process: string }> };
+  }>("/api/ports?scope=all");
+  assert.ok(Array.isArray(before.meta.listening), "响应必须包含全量监听摘要");
+  assert.ok(before.meta.listening.some((entry) => entry.port === port), "全量监听摘要必须包含控制台自身端口");
+  for (const entry of before.meta.listening) {
+    assert.ok(Number.isInteger(entry.port) && entry.port > 0 && entry.port < 65536);
+    assert.ok(Number.isInteger(entry.pid));
+    assert.equal(typeof entry.process, "string");
+  }
+  assert.ok(before.meta.listening.length >= before.ports.length);
+  try {
+    await jsonApi("/api/config", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ignored: [port] }),
+    });
+    const after = await jsonApi<{
+      ports: Array<{ port: number }>;
+      meta: { listening: Array<{ port: number }> };
+    }>("/api/ports?scope=all");
+    assert.ok(!after.ports.some((entry) => entry.port === port), "被忽略端口不应出现在列表中");
+    assert.ok(after.meta.listening.some((entry) => entry.port === port), "被忽略端口仍必须出现在告警数据源中");
+  } finally {
+    await jsonApi("/api/config", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ignored: [] }),
+    });
+  }
+});
+
+test("E2E: 重启控制台不会把仍在监听的端口误判为关闭后重新打开", async () => {
+  const home = mkdtempSync(join(tmpdir(), "devdeck-restart-"));
+  const env = { ...process.env, HOME: home, USERPROFILE: home, TMP: home, TEMP: home, TMPDIR: home, NO_COLOR: "1" };
+  interface Instance { proc: ChildProcess; base: string; token: string; closed: Promise<void> }
+  const start = async (): Promise<Instance> => {
+    const requested = await unusedPort();
+    const proc = spawn(process.execPath, [CLI, "ui", "-p", String(requested), "--no-open", "--no-color"], {
+      cwd: home, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    });
+    let output = "";
+    proc.stdout!.on("data", (chunk: Buffer) => { output += chunk.toString(); });
+    proc.stderr!.on("data", (chunk: Buffer) => { output += chunk.toString(); });
+    const base = await new Promise<string>((resolveAddress, reject) => {
+      const timer = setTimeout(() => reject(new Error(`重启实例启动超时\n${output}`)), 20000);
+      const onData = () => {
+        const match = output.match(/http:\/\/127\.0\.0\.1:\d{1,5}(?=\s)/);
+        if (match) {
+          clearTimeout(timer);
+          proc.stdout?.off("data", onData);
+          resolveAddress(match[0]);
+        }
+      };
+      proc.stdout?.on("data", onData);
+      proc.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`重启实例提前退出 (${code})\n${output}`));
+      });
+      onData();
+    });
+    const closed = new Promise<void>((resolveClosed) => proc.once("close", () => resolveClosed()));
+    const html = await (await fetch(base + "/")).text();
+    const match = html.match(/name="devdeck-token"\s+content="([^"]+)"/);
+    assert.ok(match, "页面应包含 devdeck token");
+    return { proc, base, token: match[1]!, closed };
+  };
+  const stop = async (instance: Instance): Promise<void> => {
+    if (instance.proc.exitCode === null && instance.proc.signalCode === null) instance.proc.kill("SIGTERM");
+    await instance.closed;
+  };
+  const scan = async (instance: Instance): Promise<void> => {
+    const response = await fetch(instance.base + "/api/ports?scope=all", { headers: { "X-DevDeck-Token": instance.token } });
+    assert.equal(response.status, 200);
+  };
+  const history = async (instance: Instance): Promise<Array<{ type: string; port: number; pid: number }>> => {
+    const response = await fetch(instance.base + "/api/history", { headers: { "X-DevDeck-Token": instance.token } });
+    assert.equal(response.status, 200);
+    const data = await response.json() as { events: Array<{ type: string; port: number; pid: number }> };
+    return data.events;
+  };
+  try {
+    const first = await start();
+    await scan(first);
+    await stop(first);
+    const second = await start();
+    await scan(second);
+    const events = await history(second);
+    const types = new Map<string, Set<string>>();
+    for (const event of events) {
+      const key = `${event.port}|${event.pid}`;
+      const seen = types.get(key) ?? new Set<string>();
+      seen.add(event.type);
+      types.set(key, seen);
+    }
+    for (const [key, seen] of types) {
+      assert.ok(!(seen.has("open") && seen.has("close")), `仍在监听的端口被同时记为开启与关闭：${key}`);
+    }
+    await stop(second);
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

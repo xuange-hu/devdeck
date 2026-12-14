@@ -505,39 +505,88 @@ export interface ConnectionStats {
 let connectionCache: { at: number; stats: ConnectionStats } | null = null;
 const CONNECTION_CACHE_TTL = 2000;
 
+function blankStats(): ConnectionStats {
+  return { listening: 0, established: 0, timeWait: 0, closeWait: 0, other: 0 };
+}
+
+function tally(stats: ConnectionStats, rawState: string): void {
+  const state = rawState.toUpperCase();
+  if (state === "LISTEN" || state === "LISTENING") stats.listening++;
+  else if (state === "ESTAB" || state === "ESTABLISHED") stats.established++;
+  else if (state === "TIME-WAIT" || state === "TIME_WAIT") stats.timeWait++;
+  else if (state === "CLOSE-WAIT" || state === "CLOSE_WAIT") stats.closeWait++;
+  else if (/^[A-Z_-]+$/.test(state)) stats.other++;
+}
+
+/** Linux: `ss -tan`, one state in the first column. */
+export function parseSsStats(stdout: string): ConnectionStats {
+  const stats = blankStats();
+  for (const line of stdout.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 2) continue;
+    tally(stats, cols[0] ?? "");
+  }
+  return stats;
+}
+
+/**
+ * netstat, which is what macOS has: the state is the last column, and there is
+ * no `ss` to fall back to. Reading `ss` on darwin threw, the catch swallowed it,
+ * and every macOS user saw zero connections.
+ */
+export function parseNetstatStats(stdout: string): ConnectionStats {
+  const stats = blankStats();
+  for (const line of stdout.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 4) continue;
+    if (!/^tcp/.test(cols[0] ?? "")) continue;
+    tally(stats, cols[cols.length - 1] ?? "");
+  }
+  return stats;
+}
+
+async function statsFromSs(): Promise<ConnectionStats | null> {
+  try {
+    const { stdout } = await execTimeout("ss", ["-tan"]);
+    return parseSsStats(stdout);
+  } catch {
+    return null;
+  }
+}
+
+async function statsFromNetstat(): Promise<ConnectionStats | null> {
+  try {
+    const { stdout } = await execTimeout("netstat", ["-an", "-p", "tcp"]);
+    return parseNetstatStats(stdout);
+  } catch {
+    return null;
+  }
+}
+
 export async function connectionStats(): Promise<ConnectionStats> {
   if (connectionCache && Date.now() - connectionCache.at < CONNECTION_CACHE_TTL) {
     return { ...connectionCache.stats };
   }
-  const stats: ConnectionStats = { listening: 0, established: 0, timeWait: 0, closeWait: 0, other: 0 };
-  try {
-    if (process.platform === "win32") {
+  let stats: ConnectionStats | null;
+  if (process.platform === "win32") {
+    stats = null;
+    try {
       const { stdout } = await execTimeout("netstat", ["-ano", "-p", "tcp"]);
+      stats = blankStats();
       for (const line of stdout.split(/\r?\n/)) {
         const cols = line.trim().split(/\s+/);
         if (cols.length < 4) continue;
-        const state = cols[3];
-        if (state === "LISTENING") stats.listening++;
-        else if (state === "ESTABLISHED") stats.established++;
-        else if (state === "TIME_WAIT") stats.timeWait++;
-        else if (state === "CLOSE_WAIT") stats.closeWait++;
-        else if (state && /^[A-Z_]+$/.test(state)) stats.other++;
+        tally(stats, cols[3] ?? "");
       }
-    } else {
-      const { stdout } = await execTimeout("ss", ["-tan"]);
-      for (const line of stdout.split(/\r?\n/)) {
-        const cols = line.trim().split(/\s+/);
-        const state = cols[0]?.toUpperCase() ?? "";
-        if (state === "LISTEN") stats.listening++;
-        else if (state === "ESTAB") stats.established++;
-        else if (state === "TIME-WAIT") stats.timeWait++;
-        else if (state === "CLOSE-WAIT") stats.closeWait++;
-        else if (state && /^[A-Z-]+$/.test(state)) stats.other++;
-      }
+    } catch {
+      stats = null;
     }
-  } catch {
-    /* 失败返回全零 */
+  } else if (process.platform === "darwin") {
+    stats = (await statsFromNetstat()) ?? (await statsFromSs());
+  } else {
+    stats = (await statsFromSs()) ?? (await statsFromNetstat());
   }
-  connectionCache = { at: Date.now(), stats };
-  return stats;
+  const result = stats ?? blankStats();
+  connectionCache = { at: Date.now(), stats: result };
+  return { ...result };
 }

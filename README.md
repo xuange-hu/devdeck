@@ -82,6 +82,8 @@ node dist/cli.js ui
 
 ```bash
 # 启动 Web 控制台（默认 http://127.0.0.1:7676，自动打开浏览器）
+[![ci](https://github.com/xuange-hu/devdeck/actions/workflows/ci.yml/badge.svg)](https://github.com/xuange-hu/devdeck/actions/workflows/ci.yml)
+
 devdeck
 
 # 指定端口 / 不自动开浏览器

@@ -24,7 +24,7 @@ import {
   uptime,
   networkInterfaces,
 } from "node:os";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual, randomUUID } from "node:crypto";
 import embeddedHtml from "../web/index.html";
 import {
   COMMON_PORTS,
@@ -33,6 +33,7 @@ import {
   processDetail,
   probeTcp,
   connectionStats,
+  isProtectedPid,
   type PortEntry,
 } from "./ports.js";
 import { configPath, loadConfig, saveConfig, type DevDeckConfig } from "./config.js";
@@ -126,7 +127,8 @@ function readJson(path: string): unknown {
 }
 
 function writeJson(path: string, value: unknown): void {
-  const tmp = `${path}.${process.pid}.tmp`;
+  // 临时名带随机 UUID：同机两个 DevDeck 实例共用 process.pid 前缀时会互相覆盖。
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
     writeFileSync(tmp, JSON.stringify(value), "utf-8");
     renameSync(tmp, path);
@@ -237,7 +239,9 @@ let htmlTemplate: string | null = null;
 async function getHtmlTemplate(): Promise<string> {
   if (htmlTemplate) return htmlTemplate;
   try {
-    htmlTemplate = await readFile(join(HERE, "web", "index.html"), "utf-8");
+    const fromDisk = await readFile(join(HERE, "web", "index.html"), "utf-8");
+    // 空文件视为复制失败（例如打包时 dist/web 未生成），退回内嵌模板而不是返回空白页。
+    htmlTemplate = fromDisk.length > 0 ? fromDisk : embeddedHtml;
   } catch {
     htmlTemplate = embeddedHtml;
   }
@@ -323,36 +327,6 @@ function guardWrite(req: IncomingMessage, res: ServerResponse): boolean {
   }
 
   return true;
-}
-
-/**
- * 系统关键进程黑名单：即使某进程正在监听端口，也不允许"一键释放"。
- * pid <= 4 覆盖 Windows 的 Idle(0)/System(4) 与 POSIX 的 init(1)/kthreadd(2)；
- * process.pid 是 devdeck 自己 —— 自我了断只会让排查更困难。
- */
-const PROTECTED_PROCESS_NAMES = new Set([
-  "system",
-  "idle",
-  "smss.exe",
-  "csrss.exe",
-  "wininit.exe",
-  "winlogon.exe",
-  "services.exe",
-  "lsass.exe",
-  "svchost.exe",
-  "fontdrvhost.exe",
-  "dwm.exe",
-  "init",
-  "kthreadd",
-  "systemd",
-  "launchd",
-  "kernel_task",
-]);
-
-function isProtectedPid(pid: number, name: string): boolean {
-  if (pid <= 4 || pid === process.pid) return true;
-  const normalized = name.trim().toLowerCase();
-  return PROTECTED_PROCESS_NAMES.has(normalized) || PROTECTED_PROCESS_NAMES.has(`${normalized}.exe`);
 }
 
 async function sendWebhook(url: string, event: PortEvent): Promise<void> {
@@ -589,7 +563,9 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
 
   function getScan(): Promise<ScanCache> {
     const now = Date.now();
-    if (cache && now - cache.at < SCAN_CACHE_TTL) return Promise.resolve(cache);
+    // 缓存有效期跟随上次扫描实际耗时：慢机器上一次扫描可能超过固定 TTL，
+    // 若仍按固定 800ms 判定过期，每个请求都会触发一次新的 netstat+PowerShell。
+    if (cache && now - cache.at < Math.max(SCAN_CACHE_TTL, cache.durationMs)) return Promise.resolve(cache);
     if (inflight) return inflight;
     inflight = doScan().finally(() => {
       inflight = null;
@@ -690,9 +666,8 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
           /* 单次推送失败忽略 */
         }
       };
-      if (interval > 0) {
-        void push();
-      }
+      // interval=0 时也做一次初始推送：只发心跳的"实时流"对首次连接的前端没有意义。
+      void push();
       const timer = interval > 0 ? setInterval(() => void push(), interval * 1000) : null;
       const heartbeat = setInterval(() => {
         if (!closed && !res.writableEnded && res.writableLength < 1024 * 1024) res.write(": ping\n\n");
@@ -838,7 +813,7 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
         for (let p = Math.max(1, start); p <= Math.min(65535, end) && free.length < count; p++) {
           if (!used.has(p)) free.push(p);
         }
-        json(res, 200, { start, end, free });
+        json(res, 200, { start: Math.max(1, start), end: Math.min(65535, end), free });
         return;
       }
       const port = Number(url.searchParams.get("port"));
@@ -859,7 +834,8 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
           break;
         }
       }
-      json(res, 200, { port, available: false, suggestion });
+      // 找不到可用建议时返回 null 而不是 0：0 不是合法端口，前端不应展示。
+      json(res, 200, { port, available: suggestion === 0, suggestion: suggestion === 0 ? null : suggestion });
       return;
     }
 
@@ -937,6 +913,10 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
           tree?: unknown;
         };
         if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("请求体必须为对象");
+        // port 与 pids 同时给出时静默选边会让调用方误判终止范围，直接拒绝。
+        if (body.port !== undefined && Array.isArray(body.pids)) {
+          throw new Error("port 与 pids 不能同时提供");
+        }
         const isPid = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 2147483647;
         let pids: number[];
         if (body.port !== undefined) {
@@ -1028,6 +1008,17 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
         }
         return;
       }
+    }
+
+    // 已知 /api/* 路径但不支持的方法：返回 405 + Allow，而不是含糊的 404。
+    if (path.startsWith("/api/") && req.method !== "GET" && req.method !== "POST" && req.method !== "PUT") {
+      res.writeHead(405, {
+        "Content-Type": "application/json; charset=utf-8",
+        Allow: "GET, POST, PUT",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(JSON.stringify({ ok: false, message: "方法不允许" }));
+      return;
     }
 
     json(res, 404, { ok: false, message: "接口不存在" });

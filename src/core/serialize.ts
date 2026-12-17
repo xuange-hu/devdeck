@@ -120,15 +120,14 @@ export function toCsvExtended(ports: PortEntry[], notes?: Record<string, string>
 }
 
 function mdEscape(value: string): string {
+  // Markdown 表格单元格里只需要转义反斜杠、反引号与竖线；
+  // & < > 在 Markdown 中不需要 HTML 实体转义（转了反而会原样显示 &amp;）。
   return value
     .split(/\r\n?|\n/)
     .map((line) =>
       line
         .replace(/\\/g, "\\\\")
         .replace(/`/g, "\\`")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
         .replace(/\|/g, "\\|"),
     )
     .join("<br>");
@@ -148,11 +147,11 @@ export function toMarkdown(
     `- 范围：${scopeLabel}`,
     `- 监听条目数：${ports.length}`,
     "",
-    "| 端口 | 协议 | 地址 | 分类 | 服务 | 进程 | PID | 内存(MB) |",
+    "| 端口 | 协议 | 地址 | 分类 | 服务 | 进程 | PID | 内存(KB) |",
     "| ---: | --- | --- | --- | --- | --- | ---: | ---: |",
     ...ports.map(
       (p) =>
-        `| ${p.port} | ${mdEscape(p.protocol)} | ${mdEscape(p.address ?? "")} | ${mdEscape(catName[p.category] ?? p.category)} | ${mdEscape(p.label)} | ${mdEscape(p.process)} | ${p.pid} | ${p.mem != null ? Math.round(p.mem / 1024) : "—"} |`,
+        `| ${p.port} | ${mdEscape(p.protocol)} | ${mdEscape(p.address ?? "")} | ${mdEscape(catName[p.category] ?? p.category)} | ${mdEscape(p.label)} | ${mdEscape(p.process)} | ${p.pid} | ${p.mem ?? "—"} |`,
     ),
     "",
   ];

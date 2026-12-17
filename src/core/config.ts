@@ -70,24 +70,27 @@ function parseConfig(raw: unknown): DevDeckConfig {
     raw && typeof raw === "object" && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)
       : {};
+  // 只接受整数秒：非整数（如 2.7）静默四舍五入会让调用方拿到与写入不一致的值。
   const snapshotInterval =
     typeof source.snapshotInterval === "number" &&
+    Number.isInteger(source.snapshotInterval) &&
     source.snapshotInterval >= 0 &&
     source.snapshotInterval <= 86400
-      ? Math.round(source.snapshotInterval)
+      ? source.snapshotInterval
       : 0;
   const reportInterval =
     typeof source.reportInterval === "number" &&
+    Number.isInteger(source.reportInterval) &&
     source.reportInterval >= 0 &&
     source.reportInterval <= 86400
-      ? Math.round(source.reportInterval)
+      ? source.reportInterval
       : 0;
   const interval =
     typeof source.interval === "number" &&
-    Number.isFinite(source.interval) &&
+    Number.isInteger(source.interval) &&
     source.interval >= 0 &&
     source.interval <= 60
-      ? Math.round(source.interval)
+      ? source.interval
       : DEFAULT_CONFIG.interval;
   return {
     favorites: intList(source.favorites),

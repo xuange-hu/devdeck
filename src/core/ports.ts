@@ -125,7 +125,8 @@ function dedupe(entries: PortEntry[]): PortEntry[] {
     (a, b) =>
       a.port - b.port ||
       a.protocol.localeCompare(b.protocol) ||
-      (a.address ?? "").localeCompare(b.address ?? ""),
+      (a.address ?? "").localeCompare(b.address ?? "") ||
+      a.pid - b.pid,
   );
 }
 
@@ -207,7 +208,7 @@ export function parseWindowsOutput(
 
   for (const line of tcp.split(/\r?\n/)) {
     const cols = line.trim().split(/\s+/);
-    if (cols.length < 5 || cols[3] !== "LISTENING") continue;
+    if (cols.length < 5 || cols[3] !== "LISTENING" && cols[3] !== "侦听") continue;
     add(cols[1] ?? "", Number(cols[4]), "tcp");
   }
   for (const line of udp.split(/\r?\n/)) {
@@ -478,6 +479,52 @@ export interface ProbeResult {
   error?: string;
 }
 
+/**
+ * 系统关键进程黑名单：即使某进程正在监听端口，也不允许"一键释放"。
+ * pid <= 4 覆盖 Windows 的 Idle(0)/System(4) 与 POSIX 的 init(1)/kthreadd(2)；
+ * process.pid 是 devdeck 自己 —— 自我了断只会让排查更困难。
+ * 与 server.ts 共用（判定逻辑只有一份，CLI 也复用）。
+ */
+const PROTECTED_PROCESS_NAMES = new Set([
+  "system",
+  "idle",
+  "smss.exe",
+  "csrss.exe",
+  "wininit.exe",
+  "winlogon.exe",
+  "services.exe",
+  "lsass.exe",
+  "svchost.exe",
+  "fontdrvhost.exe",
+  "dwm.exe",
+  "init",
+  "kthreadd",
+  "systemd",
+  "launchd",
+  "kernel_task",
+]);
+
+export function isProtectedPid(pid: number, name: string): boolean {
+  if (pid <= 4 || pid === process.pid) return true;
+  const normalized = name.trim().toLowerCase();
+  return PROTECTED_PROCESS_NAMES.has(normalized) || PROTECTED_PROCESS_NAMES.has(`${normalized}.exe`);
+}
+
+/**
+ * netstat 的状态列在非英文 Windows 上是本地化的（中文系统为「侦听」等），
+ * 大小写与本地化两种写法都要认，否则中文 Windows 上会一条端口都扫不到。
+ */
+const NETSTAT_STATES: Record<string, string> = {
+  LISTENING: "LISTENING",
+  "侦听": "LISTENING",
+  ESTABLISHED: "ESTABLISHED",
+  "已建立": "ESTABLISHED",
+  TIME_WAIT: "TIME_WAIT",
+  "时间等待": "TIME_WAIT",
+  CLOSE_WAIT: "CLOSE_WAIT",
+  "关闭等待": "CLOSE_WAIT",
+};
+
 export function probeTcp(host: string, port: number, timeoutMs = 3000): Promise<ProbeResult> {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -524,15 +571,15 @@ export async function connectionStats(): Promise<ConnectionStats> {
       for (const line of stdout.split(/\r?\n/)) {
         const cols = line.trim().split(/\s+/);
         if (cols.length < 4) continue;
-        const state = cols[3];
+        const state = NETSTAT_STATES[cols[3] ?? ""] ?? "";
         if (state === "LISTENING") stats.listening++;
         else if (state === "ESTABLISHED") stats.established++;
         else if (state === "TIME_WAIT") stats.timeWait++;
         else if (state === "CLOSE_WAIT") stats.closeWait++;
-        else if (state && /^[A-Z_]+$/.test(state)) stats.other++;
+        else if (cols[3] && /^[A-Z_]+$/.test(cols[3])) stats.other++;
       }
     } else {
-      const { stdout } = await execTimeout("ss", ["-tan"]);
+      const { stdout } = await execTimeout("ss", ["-H", "-tan"]);
       for (const line of stdout.split(/\r?\n/)) {
         const cols = line.trim().split(/\s+/);
         const state = cols[0]?.toUpperCase() ?? "";

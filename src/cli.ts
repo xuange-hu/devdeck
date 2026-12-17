@@ -4,7 +4,13 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { startServer } from "./core/server.js";
-import { killPort, listAllListening, listDevPorts, type PortEntry } from "./core/ports.js";
+import {
+  killPort,
+  listAllListening,
+  listDevPorts,
+  isProtectedPid,
+  type PortEntry,
+} from "./core/ports.js";
 import { toCsv, toMarkdown, toHtml, toExcelXml } from "./core/serialize.js";
 import { dispWidth, pad, terminalText } from "./core/text.js";
 
@@ -45,6 +51,7 @@ const ANSI = {
 } as const;
 type ColorName = keyof typeof ANSI;
 
+// NO_COLOR 规范：变量存在即禁用（哪怕值为空串）。
 let USE_COLOR = !("NO_COLOR" in process.env);
 
 function color(text: string, c: ColorName): string {
@@ -52,6 +59,8 @@ function color(text: string, c: ColorName): string {
 }
 
 const FALLBACK_VERSION = "0.8.0";
+// devdeck free 单次最多返回的端口数（帮助文本同步说明，避免"为什么只给 20 个"的困惑）。
+const FREE_PORT_LIMIT = 20;
 
 // 构建期由 esbuild define 注入；SEA 单文件里没有 package.json，靠它拿到真实版本
 declare const __DEVDECK_VERSION__: string | undefined;
@@ -83,7 +92,7 @@ function parseDecimal(value: string, label: string, max: number): number {
 
 function positionalNumbers(args: string[], count: number, usage: string): number[] {
   if (args.length !== count || args.some((value) => !/^\d+$/.test(value))) throw new UsageError(`用法: ${usage}`);
-  return args.map((value) => parseDecimal(value, "数字", 65535));
+  return args.map((value) => Number(value));
 }
 
 function validateCommand(command: string, flags: Flags): void {
@@ -197,10 +206,10 @@ const HELP = `DevDeck v${getVersion()} — 开发端口监管控制台
                          --format, -f <csv|json|md|html|xls>  导出格式（默认 csv）
                          --out, -o <路径>         输出文件（默认 devdeck-ports-<时间>.<格式>）
                          --all, -a                导出全部端口
-  devdeck free <起> <止>  查找范围内可用端口
+  devdeck free <起> <止>  查找范围内可用端口（最多返回 20 个）
   devdeck check <端口>    检查端口占用（退出码 0=空闲 / 1=占用）
   devdeck kill <pid>...  终止指定进程（可一次多个）
-  --tree  终止进程树
+                         --tree  终止进程树
   devdeck kill-port <端口>...  按端口终止占用进程
   devdeck help           显示本帮助
   devdeck version        显示版本号
@@ -263,10 +272,21 @@ function summarize(entries: PortEntry[], all: boolean): string {
   );
 }
 
+// CLI 内存版 firstSeen：多次 scan/watch 之间保留端口首次出现时间，--json 输出与服务端对齐。
+const firstSeenMap = new Map<number, number>();
+function stampFirstSeen(entries: PortEntry[]): PortEntry[] {
+  const now = Date.now();
+  for (const e of entries) {
+    if (!firstSeenMap.has(e.port)) firstSeenMap.set(e.port, now);
+  }
+  return entries.map((e) => ({ ...e, firstSeen: firstSeenMap.get(e.port) ?? 0 }));
+}
+
 async function cmdScan(flags: Flags): Promise<void> {
   const entries = flags.all ? await listAllListening() : await listDevPorts();
   if (flags.json) {
-    console.log(JSON.stringify(entries, null, 2));
+    // --json 输出与服务端 /api/ports 结构对齐：补 firstSeen（CLI 内存记录首次见到时间）。
+    console.log(JSON.stringify(stampFirstSeen(entries), null, 2));
     return;
   }
   renderTable(entries, "⬢ DevDeck 端口扫描");
@@ -318,18 +338,23 @@ async function cmdFind(query: string, flags: Flags): Promise<void> {
   }
   const entries = flags.all ? await listAllListening() : await listDevPorts();
   const kw = query.toLowerCase();
-  const matched = entries.filter(
-    (e) =>
-      String(e.port).includes(kw) ||
-      e.process.toLowerCase().includes(kw) ||
-      e.label.toLowerCase().includes(kw),
-  ).sort((a, b) => a.port - b.port || a.protocol.localeCompare(b.protocol) || (a.address ?? "").localeCompare(b.address ?? "") || a.pid - b.pid);
-  if (matched.length === 0) {
+  // 端口号查询时精确端口优先，避免「find 80」被 8080/8081 等子串命中排在前面。
+  const exact = entries.filter((e) => String(e.port) === query.trim());
+  const matched = entries
+    .filter(
+      (e) =>
+        String(e.port).includes(kw) ||
+        e.process.toLowerCase().includes(kw) ||
+        e.label.toLowerCase().includes(kw),
+    )
+    .sort((a, b) => a.port - b.port || a.protocol.localeCompare(b.protocol) || (a.address ?? "").localeCompare(b.address ?? "") || a.pid - b.pid);
+  const rows = [...exact, ...matched.filter((e) => !exact.includes(e))];
+  if (rows.length === 0) {
     console.log(color(`未找到匹配「${query}」的监听端口`, "yellow"));
     if (!flags.all) console.log(color("提示: 加 --all 可在全部端口中查找", "dim"));
     return;
   }
-  renderTable(matched, `匹配「${query}」的端口`);
+  renderTable(rows, `匹配「${query}」的端口`);
 }
 
 async function cmdExport(flags: Flags): Promise<void> {
@@ -350,8 +375,15 @@ async function cmdExport(flags: Flags): Promise<void> {
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
   const out = flags.out ?? `devdeck-ports-${stamp}.${format}`;
   const resolvedOut = resolve(process.cwd(), out);
-  mkdirSync(dirname(resolvedOut), { recursive: true });
-  writeFileSync(resolvedOut, content, { encoding: "utf-8", flag: "w" });
+  try {
+    mkdirSync(dirname(resolvedOut), { recursive: true });
+    writeFileSync(resolvedOut, content, { encoding: "utf-8", flag: "w" });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(color("✗", "red") + ` 导出失败：${message}（请检查路径是否已存在同名目录）`);
+    process.exitCode = 1;
+    return;
+  }
   console.log(color("✓", "green") + ` 已导出 ${entries.length} 条端口记录 → ${out}`);
 }
 
@@ -364,13 +396,13 @@ async function cmdFree(start: number, end: number): Promise<void> {
   const entries = await listAllListening();
   const used = new Set(entries.map((e) => e.port));
   const free: number[] = [];
-  for (let p = start; p <= end && free.length < 20; p++) {
+  for (let p = start; p <= end && free.length < FREE_PORT_LIMIT; p++) {
     if (!used.has(p)) free.push(p);
   }
   if (free.length === 0) {
     console.log(color(`范围 ${start}-${end} 内无空闲端口`, "yellow"));
   } else {
-    console.log(color(`范围 ${start}-${end} 内空闲端口（前 ${free.length} 个）：`, "green"));
+    console.log(color(`范围 ${start}-${end} 内空闲端口（前 ${free.length} 个，上限 ${FREE_PORT_LIMIT} 个）：`, "green"));
     console.log(free.join(", "));
   }
 }
@@ -424,6 +456,12 @@ async function cmdKillByPort(ports: string[]): Promise<void> {
     for (const pid of pids) {
       if (terminated.has(pid)) continue;
       const processName = hits.find((e) => e.pid === pid)?.process ?? "unknown";
+      // 与 Web 端一致：系统关键进程与 devdeck 自身拒绝终止。
+      if (isProtectedPid(pid, processName)) {
+        failed++;
+        console.error(color("✗", "red") + ` PID ${pid}（${processName}）是系统关键进程，拒绝终止`);
+        continue;
+      }
       try {
         await killPort(pid);
         terminated.add(pid);
@@ -445,9 +483,17 @@ async function cmdKill(pids: string[], tree = false): Promise<void> {
     return;
   }
   pids.forEach((raw) => parseDecimal(raw, "PID", 2147483647));
+  // 拉一次扫描结果用于进程名判定：受保护进程黑名单需要进程名才能识别。
+  const entries = await listAllListening();
+  const nameByPid = new Map(entries.map((e) => [e.pid, e.process] as const));
   let failed = 0;
   for (const raw of [...new Set(pids.map(Number).map(String))]) {
     const pid = Number(raw);
+    if (isProtectedPid(pid, nameByPid.get(pid) ?? "")) {
+      failed++;
+      console.error(color("✗", "red") + ` PID ${pid}（${nameByPid.get(pid) ?? "unknown"}）是系统关键进程，拒绝终止`);
+      continue;
+    }
     try {
       await killPort(pid, tree);
       console.log(color("✓", "green") + ` 已终止进程 ${pid}`);
@@ -464,7 +510,8 @@ async function cmdKill(pids: string[], tree = false): Promise<void> {
 async function openBrowser(url: string): Promise<void> {
   try {
     if (process.platform === "win32") {
-      await exec("cmd", ["/c", "start", "", url], { windowsHide: true });
+      // URL 用引号包裹：路径含空格或特殊字符时 cmd start 会解析错位。
+      await exec("cmd", ["/c", "start", "", `"${url}"`], { windowsHide: true });
     } else if (process.platform === "darwin") {
       await exec("open", [url]);
     } else {
@@ -513,9 +560,11 @@ async function main(): Promise<void> {
     case "watch":
       await cmdWatch(flags);
       break;
-    case "find":
+    case "find": {
+      if (flags.positionals.length > 1) throw new UsageError("用法: devdeck find <端口|进程名|服务名>");
       await cmdFind(flags.positionals[0]!, flags);
       break;
+    }
     case "export":
       await cmdExport(flags);
       break;

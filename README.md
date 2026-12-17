@@ -229,7 +229,7 @@ devdeck/
 │   │   ├── ports.ts         # 跨平台扫描、解析、进程详情、终止、探测
 │   │   ├── server.ts        # HTTP 服务、API、SSE、历史、审计、定时任务
 │   │   ├── config.ts        # 配置原子持久化
-│   │   ├── serialize.ts     # CSV/JSON/MD/HTML/XLS 序列化
+│   │   ├── serialize.ts      # CSV/JSON/MD/HTML/XLS 序列化
 │   │   └── text.ts          # 终端宽度与对齐
 │   └── web/index.html       # Web 控制台（单文件，脚本内联）
 └── test/                    # unit / frontend / e2e
@@ -247,7 +247,7 @@ devdeck/
 
 - 贡献指南：https://github.com/xuange-hu/devdeck/blob/main/CONTRIBUTING.md
 - 安全策略与私下报告：https://github.com/xuange-hu/devdeck/blob/main/SECURITY.md
-- CI 在 Ubuntu 与 Windows 上分别使用 Node 20/22，执行 `typecheck → build → test`，Linux 额外检查 `npm pack --dry-run`
+- CI 在 Ubuntu / Windows / macOS 三平台 × Node 18.19 / 20 / 22 / 24 矩阵上执行 `typecheck → build → test`，Linux 额外检查 `npm pack --dry-run`
 
 ## 单文件可执行（Windows）
 

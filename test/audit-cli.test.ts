@@ -9,9 +9,11 @@ const row: PortEntry = {port:8080,pid:123,protocol:'tcp',address:'127.0.0.1',pro
 test('CSV guards formulas hidden behind whitespace',()=>{
   for(const value of ['=1+1',' +SUM(A1)','\t@SUM(A1)','\ufeff-1']) assert.ok(csvEscape(value).includes("'"));
 });
-test('Markdown escapes HTML and pipes without creating new rows',()=>{
-  const text=toMarkdown([{...row,process:'<img src=x>|name\nnext'}]);
-  assert.ok(!text.includes('<img')); assert.ok(text.includes('\\|')); assert.ok(text.includes('<br>'));
+test('Markdown escapes pipes without creating new rows',()=>{
+  const text=toMarkdown([{...row,process:'a|b\nc'}]);
+  assert.ok(text.includes('\\|')); assert.ok(text.includes('<br>'));
+  // & < > 在 Markdown 中不需要 HTML 实体转义（SER-005）
+  assert.ok(!text.includes('&amp;'));
 });
 test('Excel XML removes forbidden control and surrogate characters',()=>{
   const text=toExcelXml([{...row,process:'a\u0000b\ud800c&d'}]);

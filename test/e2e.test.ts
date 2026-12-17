@@ -378,10 +378,12 @@ test("E2E: SSE 连续推送完整 JSON data 帧", async () => {
   }
 });
 
-test("E2E: SSE 暂停期间所有分块均不得含 data 帧", async () => {
+test("E2E: SSE interval=0 发送一次初始推送后不再周期推送", async () => {
   const frames = await sseFrames(0, 0, 1500);
   assert.ok(frames.some((frame) => /^retry:/m.test(frame)));
-  assert.ok(frames.every((frame) => !/^data:/m.test(frame)), "包括握手所在首块在内均不能推送 data");
+  // CORE-018: interval=0 也做一次初始推送，但不再周期推送
+  const dataFrames = frames.filter((frame) => /^data:/m.test(frame));
+  assert.equal(dataFrames.length, 1, "interval=0 应恰好发送一次初始推送");
 });
 
 test("E2E: probe 本机、批量与非法 host", async () => {

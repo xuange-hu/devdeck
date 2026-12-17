@@ -435,7 +435,7 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
     "输入端口号，如 8080": "Port, e.g. 8080", "添加到常用端口，如 3005": "Add to watch list, e.g. 3005",
     "未设置告警端口": "No alert ports", "暂无忽略的端口": "No ignored ports", "未添加自定义端口": "No custom ports", "暂无分组": "No groups",
     "内存泄漏告警": "Memory growth alert", "内存告警": "Memory alert", "告警：端口": "Alert: port", "已被": "occupied by",
-    "新增": "Added", "消失": "Removed", "暂无数据": "No data", "暂无变化记录（服务运行期间监听端口的变化会记录在这里）": "No changes recorded yet",
+    "新增": "Added", "消失": "Removed", "暂无数据": "No data", "暂无变化记录（服务运行期间监听端口的变化会记录在这里）": "No changes recorded yet", "历史加载失败": "Failed to load history",
     "暂无操作记录": "No operations yet", "暂无历史记录": "No history yet", "数据收集中…": "Collecting data…",
     "工作目录": "Working directory", "命令行": "Command line", "父进程": "Parent", "可执行路径": "Path",
     "启动时间": "Start time", "进程名": "Process", "复制启动命令": "Copy start command", "复制命令": "Copy command",
@@ -456,6 +456,7 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
     "输入多个端口（逗号分隔）后点击探测": "Enter comma-separated ports and probe", "输入主机与端口后点击探测": "Enter host and port then probe",
     "可连接": "Reachable", "不可连接": "Unreachable", "探测中…": "Probing…", "无结果": "No results",
     "内存阈值已保存": "Memory threshold saved", "Webhook 已保存": "Webhook saved", "快照间隔已保存": "Snapshot interval saved", "报告间隔已保存": "Report interval saved",
+    "快照保存失败（本地存储空间不足）": "Snapshot save failed (local storage full)", "内存阈值必须是数字": "Memory threshold must be a number",
     "已终止": "Killed", "配置保存失败": "Failed to save config", "数据获取失败": "Failed to fetch data",
     "语言已切换": "Language changed", "通知已开启": "Notifications enabled", "通知被拒绝": "Notifications denied", "当前浏览器不支持通知": "Notifications unsupported"
   };
@@ -775,7 +776,7 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
   function setLang(lang) {
     LANG = lang;
     try { localStorage.setItem("devdeck-lang", lang); } catch (e) {}
-    closeAllOverlays();
+    // 不关闭已打开的弹窗：切换语言不应打断正在进行的操作；弹窗内容下次打开时重新翻译。
     applyStaticI18n();
     renderAll();
     renderIgnoreList();
@@ -1318,6 +1319,8 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
   function openOverlay(id) {
     var ov = $(id);
     if (!ov) return;
+    // 一次只保留一个活动弹窗：否则焦点圈闭与 Esc 会把底下的弹窗一起关掉。
+    document.querySelectorAll(".ov.show").forEach(function (other) { if (other !== ov) other.classList.remove("show"); });
     lastFocus = document.activeElement;
     ov.classList.add("show");
     var focusable = ov.querySelector("button, input, select, [tabindex]");
@@ -1412,7 +1415,10 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
     if ($("detailTitle")) $("detailTitle").textContent = t("进程详情") + " · PID " + pid;
     if ($("detailBody")) $("detailBody").innerHTML = '<span class="k">' + t("加载中…") + '</span><span class="v"></span>';
     openOverlay("detailOverlay");
+    // 版本号防竞态：连续打开不同 PID 的详情时，慢的旧响应不能覆盖新内容。
+    var version = ++detailRequestVersion;
     api("/api/process?pid=" + encodeURIComponent(pid)).then(function (data) {
+      if (version !== detailRequestVersion) return;
       if (!data.ok) {
         $("detailBody").innerHTML = '<span class="k">' + t("错误") + '</span><span class="v">' + esc(data.message || tt("获取失败", "Failed")) + "</span>";
         return;
@@ -1453,7 +1459,7 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
       } else {
         $("historyList").innerHTML = list.map(historyRow).join("");
       }
-    }).catch(function () { $("historyList").innerHTML = '<span class="hint">' + t("加载中…") + "</span>"; });
+    }).catch(function () { $("historyList").innerHTML = '<span class="hint" style="color:var(--bad)">' + t("历史加载失败") + "</span>"; });
   }
   function loadAudit() {
     api("/api/audit").then(function (data) {
@@ -1484,22 +1490,26 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
     var port = Number($("probePort").value);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) { toast(tt("请输入有效端口（1-65535）", "Enter a valid port (1-65535)"), "error"); return; }
     $("probeResult").textContent = t("探测中…");
+    var probeVersion = ++probeRequestVersion;
     api("/api/probe?host=" + encodeURIComponent(host) + "&port=" + port).then(function (d) {
+      if (probeVersion !== probeRequestVersion) return;
       if (d.ok) $("probeResult").innerHTML = '<span style="color:var(--ok)">✓ ' + t("可连接") + " · " + d.latencyMs + " ms</span>";
       else $("probeResult").innerHTML = '<span style="color:var(--bad)">✗ ' + t("不可连接") + "：" + esc(d.message || d.error || tt("未知", "unknown")) + " · " + (d.latencyMs || 0) + " ms</span>";
-    }).catch(function (e) { $("probeResult").textContent = tt("探测失败：", "Probe failed: ") + ((e && e.message) || ""); });
+    }).catch(function (e) { if (probeVersion === probeRequestVersion) $("probeResult").textContent = tt("探测失败：", "Probe failed: ") + ((e && e.message) || ""); });
   }
   function batchGo() {
     var host = ($("batchHost").value || "").trim() || "127.0.0.1";
     var ports = ($("batchPorts").value || "").trim();
     if (!ports) { toast(tt("请输入端口列表", "Enter a port list"), "error"); return; }
     $("batchResult").textContent = t("探测中…");
+    var batchVersion = ++batchProbeRequestVersion;
     api("/api/probe?host=" + encodeURIComponent(host) + "&ports=" + encodeURIComponent(ports)).then(function (d) {
+      if (batchVersion !== batchProbeRequestVersion) return;
       var list = d.results || [];
       $("batchResult").innerHTML = list.length ? list.map(function (r) {
         return '<div style="display:flex;gap:10px;font-size:12px;padding:4px 0"><span class="mono" style="min-width:70px">' + r.port + '</span><span style="color:' + (r.ok ? "var(--ok)" : "var(--bad)") + '">' + (r.ok ? "✓ " + t("可连接") : "✗ " + esc(r.error || t("不可连接"))) + '</span><span class="dim">' + r.latencyMs + " ms</span></div>";
       }).join("") : '<span class="hint">' + t("无结果") + "</span>";
-    }).catch(function (e) { $("batchResult").textContent = tt("探测失败：", "Probe failed: ") + ((e && e.message) || ""); });
+    }).catch(function (e) { if (batchVersion === batchProbeRequestVersion) $("batchResult").textContent = tt("探测失败：", "Probe failed: ") + ((e && e.message) || ""); });
   }
   function showRank() {
     var list = state.ports.filter(function (p) { return p.mem; }).sort(function (a, b) { return (b.mem || 0) - (a.mem || 0); }).slice(0, 10);
@@ -1530,7 +1540,12 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
     }
     $("snapshotBody").innerHTML = html;
     openOverlay("snapshotOverlay");
-    try { localStorage.setItem("devdeck-snapshot", JSON.stringify({ time: Date.now(), ports: current })); } catch (e) {}
+    try {
+      localStorage.setItem("devdeck-snapshot", JSON.stringify({ time: Date.now(), ports: current }));
+    } catch (e) {
+      // localStorage 配额满（端口很多、快照很大）时静默失败会让"下次对比"永远为空。
+      toast(tt("快照保存失败（本地存储空间不足）", "Snapshot save failed (local storage full)"), "error");
+    }
   }
   function showSnapshotCompare() {
     var previous = null;
@@ -1544,11 +1559,11 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
     previous.ports.forEach(function (p) { before[p.port + "|" + (p.protocol || "tcp") + "|" + (p.address || "") + "|" + p.pid] = p; });
     var after = {};
     state.ports.forEach(function (p) { after[p.port + "|" + (p.protocol || "tcp") + "|" + (p.address || "") + "|" + p.pid] = p; });
-    var left = previous.ports.map(function (p) {
+    var left = previous.ports.slice().sort(function (a, b) { return a.port - b.port; }).map(function (p) {
       var key = p.port + "|" + (p.protocol || "tcp") + "|" + (p.address || "") + "|" + p.pid;
       return '<div style="font-size:12px;padding:2px 0">' + p.port + " " + esc(p.process) + (after[key] ? "" : t("（已消失）")) + "</div>";
     }).join("");
-    var right = state.ports.map(function (p) {
+    var right = state.ports.slice().sort(function (a, b) { return a.port - b.port; }).map(function (p) {
       var key = p.port + "|" + (p.protocol || "tcp") + "|" + (p.address || "") + "|" + p.pid;
       return '<div style="font-size:12px;padding:2px 0">' + p.port + " " + esc(p.process) + (before[key] ? "" : t("（新增）")) + "</div>";
     }).join("");
@@ -1574,9 +1589,11 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
   function showDashboard() {
     $("dashBody").innerHTML = '<span class="hint">' + t("加载中…") + "</span>";
     openOverlay("dashOverlay");
+    var dashVersion = ++dashboardRequestVersion;
     var stats = state.stats || {};
     var top = state.ports.filter(function (p) { return p.mem; }).sort(function (a, b) { return (b.mem || 0) - (a.mem || 0); }).slice(0, 5);
     api("/api/connections").then(function (d) { return d || {}; }).catch(function () { return {}; }).then(function (conn) {
+      if (dashVersion !== dashboardRequestVersion) return;
       var html = '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">' +
         '<span class="stat">' + t("监听") + " <b>" + (stats.total || 0) + "</b></span>" +
         '<span class="stat">' + t("开发") + " <b>" + (stats.dev || 0) + "</b></span>" +
@@ -1813,7 +1830,7 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
     showConfirm(t("确认恢复默认配置"), t("确定要清空收藏、忽略、自定义端口、告警与集成并恢复默认刷新设置吗？"), function () {
       saveConfig({ favorites: [], ignored: [], customPorts: [], interval: 3, scope: "dev", webhookUrl: "", snapshotInterval: 0, reportInterval: 0 }).then(function (ok) {
         if (!ok) return;
-        ["devdeck-notes", "devdeck-alerts", "devdeck-groups", "devdeck-port-colors", "devdeck-snapshot", "devdeck-workspace", "devdeck-mem-threshold", "devdeck-accent"].forEach(function (key) {
+        ["devdeck-notes", "devdeck-alerts", "devdeck-groups", "devdeck-port-colors", "devdeck-snapshot", "devdeck-workspace", "devdeck-mem-threshold", "devdeck-accent", "devdeck-theme", "devdeck-lang"].forEach(function (key) {
           try { localStorage.removeItem(key); } catch (e) {}
         });
         toast(t("已恢复默认配置"), "success");
@@ -1843,10 +1860,10 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
     toast(t("备份已下载"), "success");
   }
   function startupCheck() {
-    var common = [3000, 5173, 8080, 5432, 6379, 3306];
-    var occupied = state.ports.filter(function (p) { return common.indexOf(p.port) >= 0; });
+    // 检查当前范围内的"开发"类端口是否被占用，而不是再抄一份会漂移的硬编码端口表。
+    var occupied = state.ports.filter(function (p) { return p.category === "dev"; });
     if (occupied.length) {
-      toast(tt("启动端口检查：常用端口被占用 " + occupied.map(function (p) { return p.port + "(" + p.process + ")"; }).join("、"), "Startup check: occupied " + occupied.map(function (p) { return p.port + "(" + p.process + ")"; }).join(", ")), "error");
+      toast(tt("启动端口检查：" + t("开发") + "端口被占用 " + occupied.map(function (p) { return p.port + "(" + p.process + ")"; }).join("、"), "Startup check: dev ports occupied " + occupied.map(function (p) { return p.port + "(" + p.process + ")"; }).join(", ")), "error");
     } else {
       toast(t("常用开发端口均空闲"), "success");
     }
@@ -1952,7 +1969,8 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
       var tr = e.target.closest("tr");
       if (!tr || e.target.closest("[data-act]")) return;
       var key = tr.dataset.key || "";
-      var port = keyPort(key) || Number((tr.querySelector(".cport") || {}).textContent);
+      // 直接从 key 取端口：文本回退路径在 NEW 徽标存在时 Number() 会得到 NaN。
+      var port = keyPort(key);
       if (!port) return;
       var current = typeof notes[port] === "string" ? notes[port] : "";
       var value = window.prompt(t("为端口") + " " + port + " " + t("设置备注（留空清除）"), current);
@@ -2038,10 +2056,20 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
       if (!e.target.closest(".swrap")) hideSuggest();
     });
     $("intervalSel").addEventListener("change", function (e) {
+      var previous = state.config.interval;
       var value = Number(e.target.value);
       state.config.interval = value;
       updateLive();
-      saveConfig({ interval: value }).then(function () { syncRealtime(); });
+      saveConfig({ interval: value }).then(function (ok) {
+        if (ok) syncRealtime();
+        else {
+          // 保存失败回滚 UI，避免界面间隔与服务器脱节。
+          state.config.interval = previous;
+          e.target.value = String(previous);
+          updateLive();
+          syncRealtime();
+        }
+      });
     });
     $("refreshBtn").addEventListener("click", function () { fetchPorts(true); });
     $("retryBtn").addEventListener("click", function () { fetchPorts(true); });
@@ -2125,7 +2153,13 @@ html[data-theme=contrast] tbody tr.fav{background:#141414}
       if (!el) return;
       el.addEventListener("change", function () {
         if (id === "memThresholdInput") {
-          var value = Number(el.value) || 0;
+          var raw = String(el.value).trim();
+          if (raw !== "" && !/^\d+(\.\d+)?$/.test(raw)) {
+            toast(tt("内存阈值必须是数字", "Memory threshold must be a number"), "error");
+            loadIntegrationInputs();
+            return;
+          }
+          var value = Number(raw) || 0;
           memThreshold = value;
           if (value) { try { localStorage.setItem("devdeck-mem-threshold", String(value)); } catch (e) {} }
           else { try { localStorage.removeItem("devdeck-mem-threshold"); } catch (e) {} }

@@ -59,7 +59,9 @@ function invocation(args) {
 function exec(args, timeout = 30000) {
   return new Promise((resolve, reject) => {
     const inv = invocation(args);
-    const child = execFile(inv.cmd, inv.args, { windowsHide: true, timeout, maxBuffer: 8 * 1024 * 1024, shell: false, env: inv.env }, (err, stdout, stderr) => {
+    // scan 要枚举全机进程，慢机器上 PowerShell 可能超过 30s，超时文案也会误导人。
+    const effectiveTimeout = args[0] === "scan" ? 60000 : timeout;
+    const child = execFile(inv.cmd, inv.args, { windowsHide: true, timeout: effectiveTimeout, maxBuffer: 8 * 1024 * 1024, shell: false, env: inv.env }, (err, stdout, stderr) => {
       commands.delete(child);
       if (err) {
         const reason = err.killed ? "命令执行超时或已取消" : err.code === "ENOENT" ? "找不到 DevDeck，请安装 devdeck-cli 或配置 devdeck.executable" : err.message;
@@ -199,8 +201,17 @@ async function killPort() {
     assertTrusted();
     const value = await vscode.window.showInputBox({ prompt: "要终止的端口号", placeHolder: "例如 8080", validateInput: (v) => /^\d+$/.test(v) && Number(v) > 0 && Number(v) < 65536 ? undefined : "请输入 1-65535" });
     if (!value) return;
-    if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 65535) throw new Error("请输入 1-65535 的端口");
-    const confirm = await vscode.window.showWarningMessage("终止端口 " + value + " 上的进程？", { modal: true }, "终止");
+    // 先扫一次进程，确认框里显示占用进程名，避免盲杀。
+    let processLabel = "";
+    try {
+      const { stdout } = await exec(["scan", "--all", "--json"]);
+      const list = JSON.parse(stdout);
+      if (Array.isArray(list)) {
+        const hit = list.find((entry) => Number(entry.port) === Number(value));
+        if (hit && hit.process) processLabel = hit.process + "（PID " + hit.pid + "）";
+      }
+    } catch { /* 扫描失败不阻塞确认 */ }
+    const confirm = await vscode.window.showWarningMessage("终止端口 " + value + " 上的进程？" + (processLabel ? "：" + processLabel : ""), { modal: true }, "终止");
     if (confirm !== "终止") return;
     const { stdout } = await exec(["kill-port", value]);
     void vscode.window.showInformationMessage(stdout.trim() || "已终止端口 " + value);

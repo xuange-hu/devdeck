@@ -15,7 +15,7 @@ export default defineConfig([
     loader: { ".html": "text" },
     banner: { js: "#!/usr/bin/env node" },
     sourcemap: true,
-    clean: true,
+    clean: false,
     define: { __DEVDECK_VERSION__: JSON.stringify(pkg.version) },
   },
 ]);

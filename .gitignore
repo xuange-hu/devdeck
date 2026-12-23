@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist.stale-*/
 *.log
 .DS_Store
 sea-config.json

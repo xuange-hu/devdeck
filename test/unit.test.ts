@@ -5,6 +5,8 @@ import {
   parseWindowsOutput,
   parseLsofOutput,
   parseSsOutput,
+  parseNetstatStats,
+  parseSsStats,
   type PortEntry,
   type ProcInfo,
 } from "../src/core/ports.js";
@@ -170,4 +172,34 @@ test("dispWidth/pad: 中文宽度与对齐", () => {
   assert.equal(pad("中文", 6), "中文  ");
   assert.equal(pad("ab", 5), "ab   ");
   assert.equal(pad("中文", 2), "中文");
+});
+test("parseNetstatStats: macOS 没有 ss，状态在最后一列", () => {
+  const stdout = [
+    "Active Internet connections (including servers)",
+    "Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)",
+    "tcp4       0      0  127.0.0.1.3000         *.*                    LISTEN",
+    "tcp4       0      0  127.0.0.1.3000         127.0.0.1.51234        ESTABLISHED",
+    "tcp6       0      0  ::1.5432               ::1.55001              TIME_WAIT",
+    "tcp4       0      0  10.0.0.2.443           10.0.0.9.60001         CLOSE_WAIT",
+    "udp4       0      0  *.5353                 *.*",
+  ].join("\n");
+  const stats = parseNetstatStats(stdout);
+  assert.equal(stats.listening, 1);
+  assert.equal(stats.established, 1);
+  assert.equal(stats.timeWait, 1);
+  assert.equal(stats.closeWait, 1);
+  assert.equal(stats.other, 0, "udp 行没有状态列，不应被计入");
+});
+
+test("parseSsStats: Linux 状态在首列", () => {
+  const stdout = [
+    "State      Recv-Q Send-Q Local Address:Port  Peer Address:Port",
+    "LISTEN     0      128    0.0.0.0:22          0.0.0.0:*",
+    "ESTAB      0      0      10.0.0.2:22         10.0.0.9:50000",
+    "TIME-WAIT  0      0      10.0.0.2:80         10.0.0.9:50001",
+  ].join("\n");
+  const stats = parseSsStats(stdout);
+  assert.equal(stats.listening, 1);
+  assert.equal(stats.established, 1);
+  assert.equal(stats.timeWait, 1);
 });

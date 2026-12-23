@@ -2,6 +2,13 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.8.1] - 2026-12-14
+
+### 修复
+
+- **macOS 上连接统计永远是 0**：`connectionStats()` 在非 Windows 平台只调用 `ss`，而 macOS 没有 `ss`，异常被吞掉后返回全零并缓存。现在 macOS 走 `netstat -an -p tcp`（状态在最后一列），Linux 仍优先 `ss` 并以 `netstat` 兜底；新增两个解析单测，覆盖 macOS 行格式与没有状态列的 UDP 行。
+- CI 的 macOS 矩阵因此恢复绿色：`/api/connections` 在 macOS 上不再返回 `{listening: 0}`。
+
 ## [0.8.0] - 2026-11-20
 
 全面修复审查中发现的阻断与高危问题。

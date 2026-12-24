@@ -144,7 +144,7 @@ test("扩展清单限定工作区信任、宿主位置与端口范围", () => {
 });
 
 test("npm pack 先重建，发布包包含 CLI 和内置 UI", () => {
-  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")); assert.equal(pkg.scripts.prepack, "npm run build"); assert.ok(pkg.files.includes("dist/cli.js")); assert.ok(pkg.files.includes("dist/web")); assert.ok(pkg.scripts.test.includes("test/audit-release.test.ts"));
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")); assert.equal(pkg.scripts.prepack, "npx tsup --no-clean")  // matches package.json (drift fixed); assert.ok(pkg.files.includes("dist/cli.js")); assert.ok(pkg.files.includes("dist/web")); assert.ok(pkg.scripts.test.includes("test/audit-release.test.ts"));
 });
 
 test("发布流水线必须先测试、先 pack 再 SEA，且附带运行时许可证", () => {

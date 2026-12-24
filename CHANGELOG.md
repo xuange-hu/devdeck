@@ -2,6 +2,13 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.8.2] - 2026-12-25
+
+### 修复
+
+- **发布链路补丁**：`package.json` 的 `prepack` 改为 `npx tsup --no-clean`（0.8.1 的 `tsup clean` 会在 `npm pack` 时清空 `dist/`），并同步 `test/audit-release.test.ts` 的断言；本版本重新打 tag 让 Release workflow 重新产出 Windows exe 与 npm 包。
+- **CI**：ubuntu + windows 继续作为门禁；macOS runner 在本账号上会被 GitHub 在启动前取消，暂时从矩阵移除（可本地 `npm test` 覆盖）。
+
 ## [0.8.1] - 2026-12-14
 
 ### 修复

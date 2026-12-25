@@ -1,5 +1,6 @@
-﻿# DevDeck · 开发端口监管控制台
+# DevDeck · 开发端口监管控制台
 
+[![ci](https://github.com/xuange-hu/devdeck/actions/workflows/ci.yml/badge.svg)](https://github.com/xuange-hu/devdeck/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-mit-blue)](#)
 [![node](https://img.shields.io/badge/node-18%2B-green)](#)
 
@@ -85,8 +86,6 @@ node dist/cli.js ui
 
 ```bash
 # 启动 Web 控制台（默认 http://127.0.0.1:7676，自动打开浏览器）
-[![ci](https://github.com/xuange-hu/devdeck/actions/workflows/ci.yml/badge.svg)](https://github.com/xuange-hu/devdeck/actions/workflows/ci.yml)
-
 devdeck
 
 # 指定端口 / 不自动开浏览器
@@ -129,6 +128,7 @@ devdeck kill-port 8080
 
 每条结论都带端口、进程名、PID 与内存占用，可直接回到系统进程表复核。
 
+```bash
 # 检查端口（退出码 0=空闲 / 1=占用）
 devdeck check 8080
 

@@ -102,68 +102,82 @@ export function metaFor(port: number): { category: PortCategory; label: string }
   return { category: "other", label: "其他服务" };
 }
 
+// netstat / ss / lsof 在连接数很多的机器上输出可远超 Node 默认的 1 MiB 上限，必须显式放宽。
+const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
+
 function execTimeout(cmd: string, args: string[], timeout = 8000) {
-  return exec(cmd, args, { timeout, windowsHide: true });
+  return exec(cmd, args, { timeout, windowsHide: true, maxBuffer: EXEC_MAX_BUFFER });
 }
 
 function splitLocal(value: string): { address: string; port: number } {
-  const idx = value.lastIndexOf(":");
-  if (idx < 0) return { address: value, port: Number.NaN };
-  return {
-    address: value.slice(0, idx) || "*",
-    port: Number(value.slice(idx + 1)),
-  };
+  const match = value.match(/^(.*):(\d+)(?:\s+\([^)]*\))?$/);
+  if (!match) return { address: value, port: Number.NaN };
+  return { address: match[1] || "*", port: Number(match[2]) };
 }
 
 function dedupe(entries: PortEntry[]): PortEntry[] {
   const map = new Map<string, PortEntry>();
   for (const entry of entries) {
-    const key = `${entry.protocol}|${entry.address ?? ""}|${entry.port}`;
+    const key = `${entry.protocol}|${entry.address ?? ""}|${entry.port}|${entry.pid}`;
     if (!map.has(key)) map.set(key, entry);
   }
   return [...map.values()].sort(
     (a, b) =>
       a.port - b.port ||
       a.protocol.localeCompare(b.protocol) ||
-      (a.address ?? "").localeCompare(b.address ?? ""),
+      (a.address ?? "").localeCompare(b.address ?? "") ||
+      a.pid - b.pid,
   );
 }
 
 let procCache: { at: number; map: Map<number, ProcInfo> } | null = null;
+let procInflight: Promise<Map<number, ProcInfo>> | null = null;
+let procFailedAt = 0;
 const PROC_CACHE_TTL = 10000;
+const PROC_FAIL_CACHE_TTL = 5000;
 const PS_PROC_SCRIPT =
   'Get-Process | ForEach-Object { "$($_.Id)|$($_.ProcessName)|$($_.WorkingSet64)|$($_.CPU)|$($_.Path)" }';
 
 async function getProcMap(): Promise<Map<number, ProcInfo>> {
   if (procCache && Date.now() - procCache.at < PROC_CACHE_TTL) return procCache.map;
-  const map = new Map<number, ProcInfo>();
-  try {
-    const { stdout } = await execTimeout(
-      "powershell",
-      ["-NoProfile", "-NonInteractive", "-Command", PS_PROC_SCRIPT],
-      30000,
-    );
-    for (const line of stdout.split(/\r?\n/)) {
-      const parts = line.trim().split("|");
-      if (parts.length < 3) continue;
-      const pid = Number(parts[0]);
-      const name = parts[1];
-      const bytes = Number(parts[2]);
-      const cpuSec = Number(parts[3]);
-      const path = parts[4];
-      if (!Number.isInteger(pid) || !name) continue;
-      map.set(pid, {
-        name,
-        memKb: Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes / 1024) : undefined,
-        cpuSec: Number.isFinite(cpuSec) ? cpuSec : undefined,
-        path: path || undefined,
-      });
+  if (procFailedAt && Date.now() - procFailedAt < PROC_FAIL_CACHE_TTL) return new Map();
+  if (procInflight) return procInflight;
+  procInflight = (async () => {
+    const map = new Map<number, ProcInfo>();
+    try {
+      const { stdout } = await execTimeout(
+        "powershell",
+        ["-NoProfile", "-NonInteractive", "-Command", PS_PROC_SCRIPT],
+        8000,
+      );
+      for (const line of stdout.split(/\r?\n/)) {
+        const parts = line.trim().split("|");
+        if (parts.length < 3) continue;
+        const pid = Number(parts[0]);
+        const name = parts[1];
+        const bytes = Number(parts[2]);
+        const cpuSec = Number(parts[3]);
+        const path = parts.slice(4).join("|");
+        if (!Number.isSafeInteger(pid) || pid <= 0 || !name) continue;
+        if (name.includes("|")) continue;
+        map.set(pid, {
+          name,
+          memKb: Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes / 1024) : undefined,
+          cpuSec: Number.isFinite(cpuSec) ? cpuSec : undefined,
+          path: path || undefined,
+        });
+      }
+      procCache = { at: Date.now(), map };
+      procFailedAt = 0;
+    } catch {
+      // 失败也要短时记住，避免每次扫描都重新拉起 30 秒超时的子进程。
+      procFailedAt = Date.now();
     }
-    procCache = { at: Date.now(), map };
-  } catch {
-    /* 枚举失败时保留空表，进程名回退 unknown */
-  }
-  return map;
+    return map;
+  })().finally(() => {
+    procInflight = null;
+  });
+  return procInflight;
 }
 
 export function parseWindowsOutput(
@@ -175,8 +189,8 @@ export function parseWindowsOutput(
   const add = (local: string, pid: number, protocol: PortProtocol) => {
     const { address, port } = splitLocal(local);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) return;
-    if (!Number.isInteger(pid) || pid < 0) return;
-    const key = `${protocol}|${address}|${port}`;
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffffffff) return;
+    const key = `${protocol}|${address}|${port}|${pid}`;
     if (results.has(key)) return;
     const info = procs.get(pid);
     results.set(key, {
@@ -194,7 +208,7 @@ export function parseWindowsOutput(
 
   for (const line of tcp.split(/\r?\n/)) {
     const cols = line.trim().split(/\s+/);
-    if (cols.length < 5 || cols[3] !== "LISTENING") continue;
+    if (cols.length < 5 || cols[3] !== "LISTENING" && cols[3] !== "侦听") continue;
     add(cols[1] ?? "", Number(cols[4]), "tcp");
   }
   for (const line of udp.split(/\r?\n/)) {
@@ -235,7 +249,8 @@ export function parseLsofOutput(stdout: string, protocol: PortProtocol): PortEnt
     const value = line.slice(1).trim();
     if (tag === "p") {
       flush();
-      pid = Number(value);
+      const parsedPid = Number(value);
+      pid = Number.isSafeInteger(parsedPid) && parsedPid > 0 ? parsedPid : 0;
       process = "unknown";
     } else if (tag === "c") {
       process = value || "unknown";
@@ -253,12 +268,14 @@ export function parseSsOutput(stdout: string): PortEntry[] {
     const line = rawLine.trim();
     if (!line) continue;
     const match = line.match(
-      /^(tcp|udp)\s+\S+\s+\d+\s+\d+\s+(\S+)\s+\S+\s*(.*)$/,
+      /^(tcp|udp)\s+(\S+)\s+\d+\s+\d+\s+(\S+)\s+\S+\s*(.*)$/,
     );
     if (!match) continue;
     const protocol = match[1] as PortProtocol;
-    const local = match[2] ?? "";
-    const rest = match[3] ?? "";
+    const state = match[2];
+    if ((protocol === "tcp" && state !== "LISTEN") || (protocol === "udp" && state !== "UNCONN")) continue;
+    const local = match[3] ?? "";
+    const rest = match[4] ?? "";
     const { address, port } = splitLocal(local);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) continue;
     const pidMatch = rest.match(/\bpid=(\d+)/);
@@ -286,29 +303,28 @@ async function parseWindows(): Promise<PortEntry[]> {
 
 async function parseUnix(): Promise<PortEntry[]> {
   const entries: PortEntry[] = [];
-  let lsofOk = false;
+  const failed: PortProtocol[] = [];
 
-  try {
-    const { stdout } = await execTimeout("lsof", ["-iTCP", "-sTCP:LISTEN", "-n", "-P", "-Fpcn"]);
-    lsofOk = true;
-    entries.push(...parseLsofOutput(stdout, "tcp"));
-  } catch {
-    /* lsof 不可用或输出失败 */
-  }
-  try {
-    const { stdout } = await execTimeout("lsof", ["-iUDP", "-n", "-P", "-Fpcn"]);
-    lsofOk = true;
-    entries.push(...parseLsofOutput(stdout, "udp"));
-  } catch {
-    /* UDP 查询失败不影响 TCP */
+  for (const protocol of ["tcp", "udp"] as const) {
+    try {
+      const args = protocol === "tcp"
+        ? ["-iTCP", "-sTCP:LISTEN", "-n", "-P", "-Fpcn"]
+        : ["-iUDP", "-n", "-P", "-Fpcn"];
+      const { stdout } = await execTimeout("lsof", args);
+      entries.push(...parseLsofOutput(stdout, protocol));
+    } catch (err) {
+      failed.push(protocol);
+      if (process.env.DEVDECK_DEBUG) console.error(`lsof ${protocol} failed:`, err);
+    }
   }
 
-  if (!lsofOk) {
+  if (failed.length) {
     try {
       const { stdout } = await execTimeout("ss", ["-H", "-tulnp"]);
-      entries.push(...parseSsOutput(stdout));
+      const fallback = parseSsOutput(stdout);
+      entries.push(...fallback.filter((entry) => failed.includes(entry.protocol)));
     } catch {
-      return [];
+      /* 单个枚举工具不可用时保留其他协议的结果 */
     }
   }
 
@@ -463,16 +479,62 @@ export interface ProbeResult {
   error?: string;
 }
 
+/**
+ * 系统关键进程黑名单：即使某进程正在监听端口，也不允许"一键释放"。
+ * pid <= 4 覆盖 Windows 的 Idle(0)/System(4) 与 POSIX 的 init(1)/kthreadd(2)；
+ * process.pid 是 devdeck 自己 —— 自我了断只会让排查更困难。
+ * 与 server.ts 共用（判定逻辑只有一份，CLI 也复用）。
+ */
+const PROTECTED_PROCESS_NAMES = new Set([
+  "system",
+  "idle",
+  "smss.exe",
+  "csrss.exe",
+  "wininit.exe",
+  "winlogon.exe",
+  "services.exe",
+  "lsass.exe",
+  "svchost.exe",
+  "fontdrvhost.exe",
+  "dwm.exe",
+  "init",
+  "kthreadd",
+  "systemd",
+  "launchd",
+  "kernel_task",
+]);
+
+export function isProtectedPid(pid: number, name: string): boolean {
+  if (pid <= 4 || pid === process.pid) return true;
+  const normalized = name.trim().toLowerCase();
+  return PROTECTED_PROCESS_NAMES.has(normalized) || PROTECTED_PROCESS_NAMES.has(`${normalized}.exe`);
+}
+
+/**
+ * netstat 的状态列在非英文 Windows 上是本地化的（中文系统为「侦听」等），
+ * 大小写与本地化两种写法都要认，否则中文 Windows 上会一条端口都扫不到。
+ */
+const NETSTAT_STATES: Record<string, string> = {
+  LISTENING: "LISTENING",
+  "侦听": "LISTENING",
+  ESTABLISHED: "ESTABLISHED",
+  "已建立": "ESTABLISHED",
+  TIME_WAIT: "TIME_WAIT",
+  "时间等待": "TIME_WAIT",
+  CLOSE_WAIT: "CLOSE_WAIT",
+  "关闭等待": "CLOSE_WAIT",
+};
+
 export function probeTcp(host: string, port: number, timeoutMs = 3000): Promise<ProbeResult> {
   return new Promise((resolve) => {
     const started = Date.now();
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const socket = connect({ host, port });
-    const timer = setTimeout(() => finish(false, "timeout"), timeoutMs);
     const finish = (ok: boolean, error?: string) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       try {
         socket.destroy();
       } catch {
@@ -480,6 +542,7 @@ export function probeTcp(host: string, port: number, timeoutMs = 3000): Promise<
       }
       resolve({ host, port, ok, latencyMs: Date.now() - started, error });
     };
+    timer = setTimeout(() => finish(false, "timeout"), timeoutMs);
     socket.once("connect", () => finish(true));
     socket.once("error", (err) => finish(false, (err as NodeJS.ErrnoException).code ?? String(err)));
     socket.setTimeout(timeoutMs, () => finish(false, "timeout"));
@@ -497,39 +560,89 @@ export interface ConnectionStats {
 let connectionCache: { at: number; stats: ConnectionStats } | null = null;
 const CONNECTION_CACHE_TTL = 2000;
 
+function blankStats(): ConnectionStats {
+  return { listening: 0, established: 0, timeWait: 0, closeWait: 0, other: 0 };
+}
+
+function tally(stats: ConnectionStats, rawState: string): void {
+  const state = rawState.toUpperCase();
+  if (state === "LISTEN" || state === "LISTENING") stats.listening++;
+  else if (state === "ESTAB" || state === "ESTABLISHED") stats.established++;
+  else if (state === "TIME-WAIT" || state === "TIME_WAIT") stats.timeWait++;
+  else if (state === "CLOSE-WAIT" || state === "CLOSE_WAIT") stats.closeWait++;
+  else if (/^[A-Z_-]+$/.test(state)) stats.other++;
+}
+
+/** Linux: `ss -tan`, one state in the first column. */
+export function parseSsStats(stdout: string): ConnectionStats {
+  const stats = blankStats();
+  for (const line of stdout.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 2) continue;
+    tally(stats, cols[0] ?? "");
+  }
+  return stats;
+}
+
+/**
+ * netstat, which is what macOS has: the state is the last column, and there is
+ * no `ss` to fall back to. Reading `ss` on darwin threw, the catch swallowed it,
+ * and every macOS user saw zero connections.
+ */
+export function parseNetstatStats(stdout: string): ConnectionStats {
+  const stats = blankStats();
+  for (const line of stdout.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 4) continue;
+    if (!/^tcp/.test(cols[0] ?? "")) continue;
+    tally(stats, cols[cols.length - 1] ?? "");
+  }
+  return stats;
+}
+
+async function statsFromSs(): Promise<ConnectionStats | null> {
+  try {
+    const { stdout } = await execTimeout("ss", ["-tan"]);
+    return parseSsStats(stdout);
+  } catch {
+    return null;
+  }
+}
+
+async function statsFromNetstat(): Promise<ConnectionStats | null> {
+  try {
+    const { stdout } = await execTimeout("netstat", ["-an", "-p", "tcp"]);
+    return parseNetstatStats(stdout);
+  } catch {
+    return null;
+  }
+}
+
 export async function connectionStats(): Promise<ConnectionStats> {
   if (connectionCache && Date.now() - connectionCache.at < CONNECTION_CACHE_TTL) {
-    return connectionCache.stats;
+    return { ...connectionCache.stats };
   }
-  const stats: ConnectionStats = { listening: 0, established: 0, timeWait: 0, closeWait: 0, other: 0 };
-  try {
-    if (process.platform === "win32") {
+  let stats: ConnectionStats | null;
+  if (process.platform === "win32") {
+    stats = null;
+    try {
       const { stdout } = await execTimeout("netstat", ["-ano", "-p", "tcp"]);
+      stats = blankStats();
       for (const line of stdout.split(/\r?\n/)) {
         const cols = line.trim().split(/\s+/);
         if (cols.length < 4) continue;
-        const state = cols[3];
-        if (state === "LISTENING") stats.listening++;
-        else if (state === "ESTABLISHED") stats.established++;
-        else if (state === "TIME_WAIT") stats.timeWait++;
-        else if (state === "CLOSE_WAIT") stats.closeWait++;
-        else if (state && /^[A-Z_]+$/.test(state)) stats.other++;
+        // 中文 Windows 会把 LISTENING 本地化为「侦听」，先经 NETSTAT_STATES 归一再统计。
+        tally(stats, NETSTAT_STATES[cols[3] ?? ""] ?? cols[3] ?? "");
       }
-    } else {
-      const { stdout } = await execTimeout("ss", ["-tan"]);
-      for (const line of stdout.split(/\r?\n/)) {
-        const cols = line.trim().split(/\s+/);
-        const state = cols[0]?.toUpperCase() ?? "";
-        if (state === "LISTEN") stats.listening++;
-        else if (state === "ESTAB") stats.established++;
-        else if (state === "TIME-WAIT") stats.timeWait++;
-        else if (state === "CLOSE-WAIT") stats.closeWait++;
-        else if (state && /^[A-Z-]+$/.test(state)) stats.other++;
-      }
+    } catch {
+      stats = null;
     }
-  } catch {
-    /* 失败返回全零 */
+  } else if (process.platform === "darwin") {
+    stats = (await statsFromNetstat()) ?? (await statsFromSs());
+  } else {
+    stats = (await statsFromSs()) ?? (await statsFromNetstat());
   }
-  connectionCache = { at: Date.now(), stats };
-  return stats;
+  const result = stats ?? blankStats();
+  connectionCache = { at: Date.now(), stats: result };
+  return { ...result };
 }

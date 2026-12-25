@@ -4,17 +4,19 @@ Every few days I hit the same problem: something is listening on `8080`, `5173`,
 
 So I built **DevDeck**: a local port monitor and releaser.
 
+This draft describes the current source tree. The pinned `v0.8.0` download below is a historical release and does not automatically include later source fixes. Build from source or verify that a newer release contains the changes you need.
+
 ![DevDeck dashboard](https://raw.githubusercontent.com/xuange-hu/devdeck/main/docs/screenshot.png)
 
 ## What it does
 
 - Lists listening TCP/UDP ports with process, PID, memory, age, and a simple health score
-- Shows process details: command line, executable path, working directory, parent PID
+- Shows process details when the platform and permissions allow: command line, executable path, parent PID, and working directory (working directory is not currently available on Windows)
 - Kills one process, selected processes, a whole port, or a process tree
 - Pushes updates over SSE, with polling as a fallback
 - Highlights new listeners and can send browser notifications
 - Exports the current filtered list to CSV/JSON, or the full list to Markdown/HTML/Excel
-- Stores history, audit events, snapshots, and first-seen timestamps under your home directory
+- Stores history, audit events, scheduled snapshots/reports, and first-seen timestamps under your home directory; manual browser snapshots and preferences use localStorage for the current origin
 - Works in English and Chinese; dark/light/high-contrast themes
 - Binds to `127.0.0.1` by default, with a startup token and Host/Origin/Content-Type checks
 
@@ -33,7 +35,7 @@ npm install -g https://github.com/xuange-hu/devdeck/releases/download/v0.8.0/dev
 devdeck
 ```
 
-The npm registry package is still in the publishing pipeline. Until then, the release tarball above is the supported install path.
+Use `npm view devdeck-cli version` to check the current registry status. Release assets and registry packages must be checked against their own release notes; source fixes are not proof that a published artifact has been updated.
 
 ## CLI examples
 
@@ -52,7 +54,7 @@ devdeck watch -i 3 --all
 - `somo` is a strong TUI; DevDeck adds a browser table, history, and exports
 - `portracker` is a self-hosted multi-host service; DevDeck stays local and single-machine
 
-DevDeck deliberately does **not** do remote agents, Kubernetes port ownership, or cloud sync. If those are your needs, portracker or a platform tool is a better fit.
+DevDeck deliberately does **not** do remote agents, Kubernetes port ownership, or cloud sync. It sends no events by default; enabling a Webhook sends port-change events, including process and listener details, to the configured HTTP(S) endpoint. If you need multi-host monitoring, portracker or a platform tool is a better fit.
 
 ## What I would like to learn
 

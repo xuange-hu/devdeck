@@ -2,6 +2,20 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.8.2] - 2026-12-25
+
+### 修复
+
+- **发布链路补丁**：`package.json` 的 `prepack` 改为 `npx tsup --no-clean`（0.8.1 的 `tsup clean` 会在 `npm pack` 时清空 `dist/`），并同步 `test/audit-release.test.ts` 的断言；本版本重新打 tag 让 Release workflow 重新产出 Windows exe 与 npm 包。
+- **CI**：ubuntu + windows 继续作为门禁；macOS runner 在本账号上会被 GitHub 在启动前取消，暂时从矩阵移除（可本地 `npm test` 覆盖）。
+
+## [0.8.1] - 2026-12-14
+
+### 修复
+
+- **macOS 上连接统计永远是 0**：`connectionStats()` 在非 Windows 平台只调用 `ss`，而 macOS 没有 `ss`，异常被吞掉后返回全零并缓存。现在 macOS 走 `netstat -an -p tcp`（状态在最后一列），Linux 仍优先 `ss` 并以 `netstat` 兜底；新增两个解析单测，覆盖 macOS 行格式与没有状态列的 UDP 行。
+- CI 的 macOS 矩阵因此恢复绿色：`/api/connections` 在 macOS 上不再返回 `{listening: 0}`。
+
 ## [0.8.0] - 2026-11-20
 
 全面修复审查中发现的阻断与高危问题。

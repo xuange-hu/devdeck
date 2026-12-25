@@ -1,24 +1,23 @@
+const ANSI_SEQUENCE = /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))/g;
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const wideCharacter =
+  /^(?:[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]|\p{Extended_Pictographic}|\p{Emoji_Presentation}|\p{Regional_Indicator})/u;
+
+export function terminalText(value: string): string {
+  return value
+    .replace(ANSI_SEQUENCE, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
+}
+
 export function dispWidth(s: string): number {
   let w = 0;
-  for (const ch of s) {
-    const code = ch.codePointAt(0) ?? 0;
-    const wide =
-      code >= 0x1100 &&
-      (code <= 0x115f ||
-        code === 0x2329 ||
-        code === 0x232a ||
-        (code >= 0x2e80 && code <= 0xa4cf) ||
-        (code >= 0xac00 && code <= 0xd7a3) ||
-        (code >= 0xf900 && code <= 0xfaff) ||
-        (code >= 0xfe30 && code <= 0xfe6f) ||
-        (code >= 0xff00 && code <= 0xff60) ||
-        (code >= 0xffe0 && code <= 0xffe6) ||
-        (code >= 0x20000 && code <= 0x3fffd));
-    w += wide ? 2 : 1;
+  for (const { segment } of graphemes.segment(terminalText(s))) {
+    w += wideCharacter.test(segment) ? 2 : 1;
   }
   return w;
 }
 
 export function pad(s: string, n: number): string {
-  return s + " ".repeat(Math.max(0, n - dispWidth(s)));
+  const text = terminalText(s);
+  return text + " ".repeat(Math.max(0, n - dispWidth(text)));
 }

@@ -18,7 +18,7 @@
 - **Windows 单文件 exe**：内置 Node 运行时，不需要用户安装 Node
 - **导出全家桶**：CSV / JSON / Markdown / HTML / Excel XML
 - **中英文界面**：动态内容也跟随语言切换
-- **零运行时依赖**：除 Node 本身外不引入第三方运行库
+- **零第三方 npm 运行时依赖**：除 Node 本身外不引入第三方 npm 运行库；扫描仍使用系统的 `netstat`、PowerShell、`lsof`、`ss` 或 `ps`
 - **安全默认**：只监听 `127.0.0.1`，启动令牌 + Host/Origin/Content-Type 校验
 
 ## DevDeck 当前不做什么

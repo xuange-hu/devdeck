@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import {
   readFileSync,
   writeFileSync,
+  renameSync,
   mkdirSync,
   existsSync,
   readdirSync,
@@ -23,7 +24,7 @@ import {
   uptime,
   networkInterfaces,
 } from "node:os";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual, randomUUID } from "node:crypto";
 import embeddedHtml from "../web/index.html";
 import {
   COMMON_PORTS,
@@ -32,6 +33,7 @@ import {
   processDetail,
   probeTcp,
   connectionStats,
+  isProtectedPid,
   type PortEntry,
 } from "./ports.js";
 import { configPath, loadConfig, saveConfig, type DevDeckConfig } from "./config.js";
@@ -48,6 +50,7 @@ const SCAN_CACHE_TTL = 800;
 const MAX_EVENTS = 300;
 const MAX_ARTIFACTS = 200;
 const MAX_SSE_CLIENTS = 32;
+const MAX_KILL_PIDS = 100;
 const HERE = (() => {
   try {
     return dirname(fileURLToPath(import.meta.url));
@@ -93,8 +96,8 @@ export interface RunningServer {
   config: DevDeckConfig;
 }
 
-function entryKey(entry: { port: number; protocol: string; address?: string }): string {
-  return `${entry.protocol}|${entry.address ?? ""}|${entry.port}`;
+function entryKey(entry: { port: number; protocol: string; address?: string; pid?: number }): string {
+  return `${entry.protocol}|${entry.address ?? ""}|${entry.port}|${entry.pid ?? 0}`;
 }
 
 function json(res: ServerResponse, code: number, data: unknown) {
@@ -124,10 +127,13 @@ function readJson(path: string): unknown {
 }
 
 function writeJson(path: string, value: unknown): void {
+  // 临时名带随机 UUID：同机两个 DevDeck 实例共用 process.pid 前缀时会互相覆盖。
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(path, JSON.stringify(value), "utf-8");
+    writeFileSync(tmp, JSON.stringify(value), "utf-8");
+    renameSync(tmp, path);
   } catch {
-    /* 持久化失败不影响服务 */
+    try { unlinkSync(tmp); } catch { /* ignore */ }
   }
 }
 
@@ -211,7 +217,7 @@ function loadLastPorts(): { map: Map<string, PortEntry>; loaded: boolean } {
     }
     const protocol = e.protocol === "udp" ? "udp" : "tcp";
     const address = typeof e.address === "string" ? e.address : undefined;
-    map.set(entryKey({ port: e.port, protocol, address }), {
+    map.set(entryKey({ port: e.port, protocol, address, pid: e.pid }), {
       port: e.port,
       pid: e.pid,
       process: e.process,
@@ -233,7 +239,9 @@ let htmlTemplate: string | null = null;
 async function getHtmlTemplate(): Promise<string> {
   if (htmlTemplate) return htmlTemplate;
   try {
-    htmlTemplate = await readFile(join(HERE, "web", "index.html"), "utf-8");
+    const fromDisk = await readFile(join(HERE, "web", "index.html"), "utf-8");
+    // 空文件视为复制失败（例如打包时 dist/web 未生成），退回内嵌模板而不是返回空白页。
+    htmlTemplate = fromDisk.length > 0 ? fromDisk : embeddedHtml;
   } catch {
     htmlTemplate = embeddedHtml;
   }
@@ -252,19 +260,27 @@ function htmlHeaders(): Record<string, string> {
   };
 }
 
+class RequestBodyTooLargeError extends Error {
+  constructor() {
+    super("请求体过大");
+  }
+}
+
 async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of req) {
-    const buf = chunk as Buffer;
+  const declaredSize = Number(req.headers["content-length"]);
+  if (Number.isFinite(declaredSize) && declaredSize > 64 * 1024) {
+    req.resume();
+    throw new RequestBodyTooLargeError();
+  }
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buf.length;
     if (size > 64 * 1024) {
-      try {
-        req.destroy();
-      } catch {
-        /* ignore */
-      }
-      throw new Error("请求体过大");
+      chunks.length = 0;
+      req.resume();
+      throw new RequestBodyTooLargeError();
     }
     chunks.push(buf);
   }
@@ -298,7 +314,7 @@ function guardWrite(req: IncomingMessage, res: ServerResponse): boolean {
   const origin = req.headers.origin;
   if (typeof origin === "string") {
     const host = String(req.headers.host ?? "");
-    if (origin === "null" || origin !== `http://${host}`) {
+    if (origin === "null" || (origin !== `http://${host}` && origin !== `https://${host}`)) {
       json(res, 403, { ok: false, message: "跨站写请求已被拒绝（Origin 校验失败）" });
       return false;
     }
@@ -311,35 +327,6 @@ function guardWrite(req: IncomingMessage, res: ServerResponse): boolean {
   }
 
   return true;
-}
-
-/**
- * 系统关键进程黑名单：即使某进程正在监听端口，也不允许"一键释放"。
- * pid <= 4 覆盖 Windows 的 Idle(0)/System(4) 与 POSIX 的 init(1)/kthreadd(2)；
- * process.pid 是 devdeck 自己 —— 自我了断只会让排查更困难。
- */
-const PROTECTED_PROCESS_NAMES = new Set([
-  "system",
-  "idle",
-  "smss.exe",
-  "csrss.exe",
-  "wininit.exe",
-  "winlogon.exe",
-  "services.exe",
-  "lsass.exe",
-  "svchost.exe",
-  "fontdrvhost.exe",
-  "dwm.exe",
-  "init",
-  "kthreadd",
-  "systemd",
-  "launchd",
-  "kernel_task",
-]);
-
-function isProtectedPid(pid: number, name: string): boolean {
-  if (pid <= 4 || pid === process.pid) return true;
-  return PROTECTED_PROCESS_NAMES.has(name.trim().toLowerCase());
 }
 
 async function sendWebhook(url: string, event: PortEvent): Promise<void> {
@@ -576,7 +563,9 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
 
   function getScan(): Promise<ScanCache> {
     const now = Date.now();
-    if (cache && now - cache.at < SCAN_CACHE_TTL) return Promise.resolve(cache);
+    // 缓存有效期跟随上次扫描实际耗时：慢机器上一次扫描可能超过固定 TTL，
+    // 若仍按固定 800ms 判定过期，每个请求都会触发一次新的 netstat+PowerShell。
+    if (cache && now - cache.at < Math.max(SCAN_CACHE_TTL, cache.durationMs)) return Promise.resolve(cache);
     if (inflight) return inflight;
     inflight = doScan().finally(() => {
       inflight = null;
@@ -602,6 +591,11 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
       .map((e) => ({ ...e, firstSeen: firstSeen.get(e.port) ?? scan.at }));
   }
 
+  // 告警端口不随范围与忽略列表变化，因此必须单独给出全量监听摘要。
+  function listeningSummary(scan: ScanCache): Array<{ port: number; pid: number; process: string }> {
+    return scan.all.map((e) => ({ port: e.port, pid: e.pid, process: e.process }));
+  }
+
   async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     if (!apiAccess(req, res, url, token)) return;
     const path = url.pathname;
@@ -621,6 +615,7 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
           durationMs: scan.durationMs,
           timestamp: scan.at,
           platform: process.platform,
+          listening: listeningSummary(scan),
         },
       });
       return;
@@ -631,12 +626,13 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
         json(res, 503, { ok: false, message: "实时连接数已达上限" });
         return;
       }
-      sseClients++;
-      const requested = Number(url.searchParams.get("interval"));
+      const requestedInterval = url.searchParams.get("interval");
+      const requested = requestedInterval === null ? Number.NaN : Number(requestedInterval);
       const interval =
         Number.isFinite(requested) && requested >= 0 && requested <= 60
           ? Math.round(requested)
           : config.interval;
+      sseClients++;
       const scope = url.searchParams.get("scope") === "all" ? "all" : "dev";
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -647,7 +643,9 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
       res.write("retry: 4000\n\n");
       let closed = false;
       const send = (payload: unknown) => {
-        if (!closed && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        if (!closed && !res.writableEnded && res.writableLength < 1024 * 1024) {
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        }
       };
       const push = async () => {
         try {
@@ -661,18 +659,18 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
               durationMs: scan.durationMs,
               timestamp: scan.at,
               platform: process.platform,
+              listening: listeningSummary(scan),
             },
           });
         } catch {
           /* 单次推送失败忽略 */
         }
       };
-      if (interval > 0) {
-        void push();
-      }
+      // interval=0 时也做一次初始推送：只发心跳的"实时流"对首次连接的前端没有意义。
+      void push();
       const timer = interval > 0 ? setInterval(() => void push(), interval * 1000) : null;
       const heartbeat = setInterval(() => {
-        if (!closed && !res.writableEnded) res.write(": ping\n\n");
+        if (!closed && !res.writableEnded && res.writableLength < 1024 * 1024) res.write(": ping\n\n");
       }, 15000);
       const close = () => {
         if (closed) return;
@@ -680,14 +678,16 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
         sseClients = Math.max(0, sseClients - 1);
         if (timer) clearInterval(timer);
         clearInterval(heartbeat);
+        server.off("close", close);
         try {
           res.end();
         } catch {
           /* ignore */
         }
       };
-      req.on("close", close);
+      req.on("aborted", close);
       res.on("close", close);
+      server.on("close", close);
       return;
     }
 
@@ -804,7 +804,8 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
     if (req.method === "GET" && path === "/api/suggest-port") {
       const start = Number(url.searchParams.get("start"));
       const end = Number(url.searchParams.get("end"));
-      const count = Math.max(1, Math.min(50, Number(url.searchParams.get("count") || 1)));
+      const rawCount = url.searchParams.get("count");
+      const count = rawCount === null ? 1 : Math.max(1, Math.min(50, Number(rawCount) || 1));
       if (Number.isInteger(start) && Number.isInteger(end) && end > start) {
         const scan = await getScan();
         const used = new Set(scan.all.map((e) => e.port));
@@ -812,7 +813,7 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
         for (let p = Math.max(1, start); p <= Math.min(65535, end) && free.length < count; p++) {
           if (!used.has(p)) free.push(p);
         }
-        json(res, 200, { start, end, free });
+        json(res, 200, { start: Math.max(1, start), end: Math.min(65535, end), free });
         return;
       }
       const port = Number(url.searchParams.get("port"));
@@ -833,7 +834,8 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
           break;
         }
       }
-      json(res, 200, { port, available: false, suggestion });
+      // 找不到可用建议时返回 null 而不是 0：0 不是合法端口，前端不应展示。
+      json(res, 200, { port, available: suggestion === 0, suggestion: suggestion === 0 ? null : suggestion });
       return;
     }
 
@@ -910,9 +912,16 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
           port?: unknown;
           tree?: unknown;
         };
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("请求体必须为对象");
+        // port 与 pids 同时给出时静默选边会让调用方误判终止范围，直接拒绝。
+        if (body.port !== undefined && Array.isArray(body.pids)) {
+          throw new Error("port 与 pids 不能同时提供");
+        }
+        const isPid = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 2147483647;
         let pids: number[];
         if (body.port !== undefined) {
-          const target = Number(body.port);
+          const target = body.port;
+          if (typeof target !== "number" || !Number.isInteger(target) || target < 1 || target > 65535) throw new Error("端口参数无效");
           const scan = await getScan();
           pids = [
             ...new Set(scan.all.filter((e) => e.port === target).map((e) => e.pid).filter((p) => p > 0)),
@@ -922,19 +931,22 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
             return;
           }
         } else if (Array.isArray(body.pids)) {
-          pids = body.pids.map(Number);
+          if (body.pids.length > MAX_KILL_PIDS || !body.pids.every(isPid)) throw new Error("PID 列表无效或超过 100 项");
+          pids = body.pids;
         } else {
-          pids = [Number(body.pid)];
+          if (!isPid(body.pid)) throw new Error("缺少有效的 PID");
+          pids = [body.pid];
         }
-        const valid = [...new Set(pids.filter((p) => Number.isInteger(p) && p > 0))];
+        const valid = [...new Set(pids)];
         if (valid.length === 0) {
           json(res, 400, { ok: false, message: "缺少有效的 PID" });
           return;
         }
         const results: { pid: number; ok: boolean; message?: string }[] = [];
         // PID 白名单：只允许终止"当前扫描中确实在监听端口、且不是系统关键进程"
-        // 的 PID。即使前两道闸门被绕过，也无法盲杀任意进程；同时天然免疫
-        // "扫描与 kill 之间 PID 被系统复用"的竞态。
+        // 的 PID。执行前重新扫描缩小过期缓存窗口，但仍不能消除操作系统 PID 复用竞态。
+        if (inflight) await inflight;
+        cache = null;
         const scanForKill = await getScan();
         const listening = new Map(scanForKill.all.map((e) => [e.pid, e.process]));
         for (const pid of valid) {
@@ -970,7 +982,7 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        json(res, 400, { ok: false, message });
+        json(res, err instanceof RequestBodyTooLargeError ? 413 : 400, { ok: false, message });
       }
       return;
     }
@@ -992,10 +1004,21 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
           json(res, 200, { ok: true, config });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          json(res, 400, { ok: false, message });
+          json(res, err instanceof RequestBodyTooLargeError ? 413 : 400, { ok: false, message });
         }
         return;
       }
+    }
+
+    // 已知 /api/* 路径但不支持的方法：返回 405 + Allow，而不是含糊的 404。
+    if (path.startsWith("/api/") && req.method !== "GET" && req.method !== "POST" && req.method !== "PUT") {
+      res.writeHead(405, {
+        "Content-Type": "application/json; charset=utf-8",
+        Allow: "GET, POST, PUT",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(JSON.stringify({ ok: false, message: "方法不允许" }));
+      return;
     }
 
     json(res, 404, { ok: false, message: "接口不存在" });
@@ -1044,7 +1067,7 @@ export function startServer(defaultPort = 7676): Promise<RunningServer> {
     const tryListen = (port: number) => {
       const onError = (err: NodeJS.ErrnoException) => {
         server.removeListener("error", onError);
-        if (err.code === "EADDRINUSE" && attempts < 10) {
+        if (err.code === "EADDRINUSE" && attempts < 10 && port < 65535) {
           attempts += 1;
           tryListen(port + 1);
         } else {

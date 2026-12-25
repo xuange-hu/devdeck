@@ -24,7 +24,9 @@ npm install
 npm run build
 ```
 
-扩展会自动检测工作区下的 `dist/cli.js`，无需全局安装。
+扩展会依次检查可信工作区的各个根目录；只有 `package.json` 名称为 `devdeck-cli` 且存在 `dist/cli.js` 时才使用本地构建产物。未找到时使用 PATH 中的全局安装。受限模式和虚拟工作区不运行进程命令。
+
+Windows 支持 `.exe` 或 CLI 的 `.js` 完整路径（路径可含空格），标准 npm 全局 `.cmd` 入口会解析为相邻 `node_modules/devdeck-cli/dist/cli.js`。自定义批处理及包含参数的 shell 命令不作为可执行路径使用。在 SSH、容器等远程工作区中，命令运行在工作区宿主，浏览器地址通过 VS Code 端口转发打开。
 
 ## 本地安装
 
@@ -47,7 +49,7 @@ code --install-extension devdeck-vscode-0.1.0.vsix
 
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
-| `devdeck.executable` | `devdeck` | CLI 路径；工作区存在 `dist/cli.js` 时自动回退 |
+| `devdeck.executable` | `devdeck` | 可执行文件或 CLI JavaScript 路径；优先使用可信 DevDeck 工作区的构建产物 |
 | `devdeck.port` | `7676` | Web 控制台端口 |
 
 ## 发布到 Marketplace

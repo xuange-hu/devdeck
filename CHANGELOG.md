@@ -2,6 +2,14 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 依赖
+
+- `tsup` 8.3.5 → 9.0.0：`npm run build` 通过，`npm run typecheck` 通过，`npm test` 125/125 通过。
+- `typescript` 保持 5.x，升级到 5.9.3（原为 5.7.2）。**未升级到 7.1.2**：TypeScript 7 的原生编译器包只导出 `version` / `versionMajorMinor`，不再提供 JavaScript 编译器 API；`test/audit-web.test.ts` 依赖 `ts.createSourceFile` / `ts.ScriptTarget` / `ts.isFunctionDeclaration` / `ts.forEachChild`，实测 `npm run typecheck` 报 TS2339/TS2694，`npm test` 运行时报 `TypeError: Cannot read properties of undefined (reading 'Latest')`。待该测试改用其他解析方式或 TS 7 提供兼容 API 后再评估。
+- `npm audit` 0 条。
+
 ## [0.8.3] - 2026-12-26
 
 ### 安全与依赖

@@ -154,6 +154,21 @@ function artifacts(directory: string, prefix: string): string[] {
   return existsSync(directory) ? readdirSync(directory).filter((name) => name.startsWith(prefix)) : [];
 }
 
+async function waitForHealth(attempts = 30): Promise<Response> {
+  let lastError: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const response = await request("/api/health");
+      if (response.status === 200) return response;
+      lastError = new Error(`health 返回 ${response.status}`);
+    } catch (err) {
+      lastError = err;
+    }
+    await delay(100);
+  }
+  throw lastError instanceof Error ? lastError : new Error("health 检查失败");
+}
+
 async function waitForArtifacts(directory: string, prefix: string): Promise<string[]> {
   const deadline = Date.now() + 15000;
   do {
@@ -180,7 +195,7 @@ before(async () => {
   child.stderr!.on("data", collect);
   base = await waitForAddress(child);
   port = Number(new URL(base).port);
-  const health = await request("/api/health");
+  const health = await waitForHealth();
   assert.equal(health.status, 200);
   const page = await request("/");
   assert.equal(page.status, 200);

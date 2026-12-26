@@ -1,6 +1,6 @@
 {
   "name": "devdeck-cli",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "开发端口监管控制台：实时监控、一键释放被占用端口（CLI + Web UI）",
   "type": "module",
   "homepage": "https://github.com/xuange-hu/devdeck#readme",
@@ -40,6 +40,9 @@
     "tsup": "^8.3.5",
     "tsx": "^4.23.15",
     "typescript": "^5.7.2"
+  },
+  "overrides": {
+    "esbuild": "^0.28.2"
   },
   "keywords": [
     "port",

@@ -2,6 +2,18 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.8.3] - 2026-12-26
+
+### 安全与依赖
+
+- 通过 `overrides` 将 `tsup` 依赖树里的 `esbuild` 提升到 `^0.28.2`，消除 GHSA-g7r4-m6w7-qqqr（Windows 开发服务器任意文件读，low）；`npm audit` 由 1 条降为 0 条。
+- 锁定文件刷新到当前范围内最新版本：`@types/node` 22.20.8、`tsx` 4.23.16。
+
+### 测试
+
+- `test/e2e.test.ts` 的启动前健康检查改为短暂重试（最多 30 × 100ms），修复并行跑全部测试文件时偶发的 `fetch failed`。
+- `npm run build`、`npm run typecheck`、`npm test`（125 例）全部通过。
+
 ## [0.8.2] - 2026-12-25
 
 ### 修复

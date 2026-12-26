@@ -6,8 +6,9 @@
 
 ### 依赖
 
-- `tsup` 8.3.5 → 9.0.0：`npm run build` 通过，`npm run typecheck` 通过，`npm test` 125/125 通过。
-- `typescript` 保持 5.x，升级到 5.9.3（原为 5.7.2）。**未升级到 7.1.2**：TypeScript 7 的原生编译器包只导出 `version` / `versionMajorMinor`，不再提供 JavaScript 编译器 API；`test/audit-web.test.ts` 依赖 `ts.createSourceFile` / `ts.ScriptTarget` / `ts.isFunctionDeclaration` / `ts.forEachChild`，实测 `npm run typecheck` 报 TS2339/TS2694，`npm test` 运行时报 `TypeError: Cannot read properties of undefined (reading 'Latest')`。待该测试改用其他解析方式或 TS 7 提供兼容 API 后再评估。
+- `typescript` 5.7.2 → 5.9.3（范围内最新 5.x）：`npm run build`、`npm run typecheck`、`npm test` 125/125 通过。
+- `tsup` 保持在 8.x（锁定到 8.5.1，`engines.node >= 18`）。**未升级到 9.0.0**：tsup 9 要求 `node ^22.18.0 || ^24.11.0 || >=26.0.0`，在分支上验证时本地 Node 24 构建通过，但 CI 的 `Node 18.19.0` 任务（Windows 与 Ubuntu）在 `npm run build` 步骤失败，与本项目 `engines >=18` 及 CI 矩阵（18/20/22/24）冲突；如未来放弃 Node 18/20 可重新评估。
+- **TypeScript 7.1.2 未采用**：TypeScript 7 的原生编译器包只导出 `version` / `versionMajorMinor`，不再提供 JavaScript 编译器 API；`test/audit-web.test.ts` 依赖 `ts.createSourceFile` / `ts.ScriptTarget` / `ts.isFunctionDeclaration` / `ts.forEachChild`，实测 `npm run typecheck` 报 TS2339/TS2694，`npm test` 运行时报 `TypeError: Cannot read properties of undefined (reading 'Latest')`。待该测试改用其他解析方式或 TS 7 提供兼容 API 后再评估。
 - `npm audit` 0 条。
 
 ## [0.8.3] - 2026-12-26

@@ -1,4 +1,8 @@
-﻿# DevDeck · 开发端口监管控制台
+# DevDeck · 开发端口监管控制台
+
+[![ci](https://github.com/xuange-hu/devdeck/actions/workflows/ci.yml/badge.svg)](https://github.com/xuange-hu/devdeck/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-mit-blue)](#)
+[![node](https://img.shields.io/badge/node-18%2B-green)](#)
 
 本地端口监控与释放工具：**Web 图形控制台** + **命令行**双形态，零第三方 npm 运行时依赖；扫描依赖操作系统提供的网络与进程命令。
 
@@ -82,8 +86,6 @@ node dist/cli.js ui
 
 ```bash
 # 启动 Web 控制台（默认 http://127.0.0.1:7676，自动打开浏览器）
-[![ci](https://github.com/xuange-hu/devdeck/actions/workflows/ci.yml/badge.svg)](https://github.com/xuange-hu/devdeck/actions/workflows/ci.yml)
-
 devdeck
 
 # 指定端口 / 不自动开浏览器
@@ -110,7 +112,23 @@ devdeck kill 12345 --tree
 
 # 按端口终止占用进程
 devdeck kill-port 8080
+```
 
+真实输出（`devdeck scan`，本机实测）：
+
+```
+⬢ DevDeck 端口扫描
+端口    分类  服务                进程     PID      内存  
+──────  ────  ──────────────────  ───────  ───────  ───────
+4001    开发  开发服务备用        QQ       1121300  365 MB
+8888    开发  Jupyter / 后端服务  pythonw  27060    24 MB 
+
+共 2 个监听端口  开发 2  数据库 0  缓存 0  其他 0  · 常用开发端口（--all 查看全部）
+```
+
+每条结论都带端口、进程名、PID 与内存占用，可直接回到系统进程表复核。
+
+```bash
 # 检查端口（退出码 0=空闲 / 1=占用）
 devdeck check 8080
 

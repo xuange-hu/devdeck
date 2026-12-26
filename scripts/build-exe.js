@@ -34,7 +34,7 @@ try {
   copyFileSync(process.execPath, stagedExe);
   console.log("[5/5] 注入 blob …");
   execFileSync(process.execPath, ["--max-old-space-size=8192", postject, stagedExe, "NODE_SEA_BLOB", blob, "--sentinel-fuse", "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2"], { cwd: root, stdio: "inherit", timeout: 600000 });
-  const version = execFileSync(stagedExe, ["version"], { encoding: "utf8", timeout: 30000 }).trim();
+  const version = execFileSync(stagedExe, ["version"], { encoding: "utf8", timeout: 120000, windowsHide: true }).trim();
   if (!version.includes(pkg.version)) throw new Error("生成的 exe 版本验证失败: " + version);
   copyFileSync(join(dirname(process.execPath), "LICENSE"), join(work, "NODE-LICENSE.txt"));
   renameSync(stagedExe, exe);
